@@ -8,6 +8,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
+import { fixtureUrl, isFixtureSnapshot } from '../../../.codex/chief-siri-fixture.mjs';
 
 test('installed Chrome Control locked preparation evidence', async t => {
   const root = await mkdtemp(join(tmpdir(), 'chief-chrome-contract-'));
@@ -36,7 +37,10 @@ test('installed Chrome Control locked preparation evidence', async t => {
   }
   const prior = await load('afc38ab6be444a894bcb4ae6d5a5387d626325c3538cebda05d2d46c3c051d98');
   const candidate = await load('4a1189d1a968330d3a384cc63bdbf099b227dc7680647fb546684099e185763f');
-  const prepare = { profile: 'personal', url: 'https://fixture.invalid/chief-siri', workspaceLabel: 'chief-siri-fixture' };
+  const prepare = { profile: 'personal', url: fixtureUrl, workspaceLabel: 'chief-siri-fixture' };
+  const fixtureSnapshot = [{ frameId: 0, result: {
+    url: fixtureUrl, title: 'Chief Siri synthetic fixture', text: 'Chief Siri synthetic fixture\n\nFixture ready',
+  } }];
 
   function fixture(name, { wake = false, wrongPlacement = false, visibleAfterRule = false }, libraries = prior) {
     const launchMarker = join(root, name);
@@ -85,7 +89,7 @@ test('installed Chrome Control locked preparation evidence', async t => {
       if (input.action === 'list') return { ok: true, profile: 'personal', result: launched() ? [{ id: 7, tabs: [{ id: 8 }] }] : [] };
       assert.equal(input.action, 'snapshot');
       snapshots.push({ signed: Boolean(input.handle?.capability), visible: ruleRemoved && visibleAfterRule });
-      return { ok: true, profile: 'personal', result: [] };
+      return { ok: true, profile: 'personal', result: fixtureSnapshot };
     };
     const native = libraries.createChromeNative({ desktop, bridge });
     const chrome = libraries.createChrome({ native });
@@ -124,7 +128,9 @@ test('installed Chrome Control locked preparation evidence', async t => {
 
   await t.test('candidate binds its initial snapshot to signed ownership and refuses a visible workspace', async () => {
     const hidden = fixture('candidate-hidden', {}, candidate);
-    assert.equal((await hidden.prepare()).verified, true);
+    const prepared = await hidden.prepare();
+    assert.equal(prepared.verified, true);
+    assert.equal(isFixtureSnapshot(prepared.snapshot), true);
     assert.deepEqual(hidden.snapshots, [{ signed: true, visible: false }]);
     const visible = fixture('candidate-visible', { visibleAfterRule: true }, candidate);
     await assert.rejects(visible.prepare, /workspace is visible/);

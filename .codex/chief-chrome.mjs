@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
+import { fixtureUrl, isFixtureSnapshot } from './chief-siri-fixture.mjs';
 
 const worktree = join(homedir(), '.config/dotfiles-worktrees/chief-chrome-siri');
 if (await realpath(process.cwd()) !== worktree || import.meta.dirname !== join(worktree, '.codex')) {
@@ -29,9 +30,9 @@ const profile = 'personal';
 const workflow = 'workflow.prepare_page';
 // A supplied URL is private registration configuration, never model input.
 // The activation registration deliberately has no approved HTTPS fixture bound.
-const fixture = process.argv[2] && new URL(process.argv[2]);
-if (fixture && (fixture.protocol !== 'https:' || fixture.username || fixture.password || fixture.hash)) {
-  throw Error('An exact HTTPS fixture URL without userinfo or a fragment is required');
+const fixture = process.argv[2];
+if (fixture !== undefined && fixture !== fixtureUrl) {
+  throw Error('Only the exact Chief Siri synthetic HTTPS fixture can be registered');
 }
 let attempted = false;
 
@@ -73,9 +74,10 @@ async function prepare() {
     attempted = true;
     process.env.ASH_CHROME_ALLOW_LOCKED_LAUNCH = '1';
     try {
-      const result = await chrome.call(workflow, { profile, url: fixture.href, workspaceLabel: 'chief-siri-fixture' });
+      const result = await chrome.call(workflow, { profile, url: fixture, workspaceLabel: 'chief-siri-fixture' });
       const after = await lockedDesktop();
-      if (JSON.stringify(before) !== JSON.stringify(after) || !result.handle?.capability) throw Error('Desktop or signed ownership verification failed');
+      if (JSON.stringify(before) !== JSON.stringify(after) || !result.handle?.capability ||
+          !isFixtureSnapshot(result.snapshot)) throw Error('Desktop, signed ownership, or fixture verification failed');
       return { outcome: result.outcome, verified: result.verified, handle: result.handle };
     } catch {
       throw Error('Preparation did not verify. Treat the effect as uncertain and inspect before any retry');
