@@ -1,0 +1,5 @@
+[mcp_servers.chief_chrome]
+command = "/usr/bin/node"
+args = ["/home/martins/.config/dotfiles-worktrees/chief-chrome-siri/.codex/chief-chrome.mjs"]
+cwd = "/home/martins/.config/dotfiles-worktrees/chief-chrome-siri"
+tool_timeout_sec = 60

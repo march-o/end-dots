@@ -1,4 +1,4 @@
-// Evidence probe for the installed locked-browser contract. Run with
+// Evidence probe for the retained and activated locked-browser contracts. Run with
 // node --test sdata/dist-arch/tests/probe-chrome-control-locked-prepare.mjs
 // A passing case reproduces a gap. No live browser or desktop is contacted.
 import assert from 'node:assert/strict';
@@ -27,12 +27,18 @@ test('installed Chrome Control locked preparation evidence', async t => {
   await writeFile(profiles, JSON.stringify({ schemaVersion: 1, profiles: { personal: { directory: 'Default' } } }));
   await writeFile(join(data, 'Local State'), JSON.stringify({ profile: { info_cache: { Default: {} } } }));
 
-  const lib = join(homedir(), '.local/share/chrome-control/current/lib');
-  const { createChrome } = await import(pathToFileURL(join(lib, 'chrome.mjs')));
-  const { createChromeNative } = await import(pathToFileURL(join(lib, 'native.mjs')));
+  const releases = join(homedir(), '.local/share/chrome-control/releases');
+  async function load(release) {
+    const lib = join(releases, release, 'lib');
+    const { createChrome } = await import(pathToFileURL(join(lib, 'chrome.mjs')));
+    const { createChromeNative } = await import(pathToFileURL(join(lib, 'native.mjs')));
+    return { createChrome, createChromeNative };
+  }
+  const prior = await load('afc38ab6be444a894bcb4ae6d5a5387d626325c3538cebda05d2d46c3c051d98');
+  const candidate = await load('4a1189d1a968330d3a384cc63bdbf099b227dc7680647fb546684099e185763f');
   const prepare = { profile: 'personal', url: 'https://fixture.invalid/chief-siri', workspaceLabel: 'chief-siri-fixture' };
 
-  function fixture(name, { wake = false, wrongPlacement = false, visibleAfterRule = false }) {
+  function fixture(name, { wake = false, wrongPlacement = false, visibleAfterRule = false }, libraries = prior) {
     const launchMarker = join(root, name);
     const launched = () => existsSync(launchMarker);
     const snapshots = [];
@@ -81,8 +87,8 @@ test('installed Chrome Control locked preparation evidence', async t => {
       snapshots.push({ signed: Boolean(input.handle?.capability), visible: ruleRemoved && visibleAfterRule });
       return { ok: true, profile: 'personal', result: [] };
     };
-    const native = createChromeNative({ desktop, bridge });
-    const chrome = createChrome({ native });
+    const native = libraries.createChromeNative({ desktop, bridge });
+    const chrome = libraries.createChrome({ native });
     return { prepare: () => chrome.call('workflow.prepare_page', prepare), native, launched, powerSamples, snapshots };
   }
 
@@ -108,5 +114,20 @@ test('installed Chrome Control locked preparation evidence', async t => {
     assert.deepEqual(run.snapshots, [{ signed: false, visible: true }]);
     await assert.rejects(run.native('snapshot', { profile: 'personal', tabId: result.handle.tabId, handle: result.handle }), /workspace is visible/);
     assert.equal(run.snapshots.length, 1);
+  });
+
+  await t.test('candidate stops on display wake and takes no snapshot', async () => {
+    const run = fixture('candidate-wake', { wake: true }, candidate);
+    await assert.rejects(run.prepare, { uncertain: true, message: /Display power changed/ });
+    assert.deepEqual(run.snapshots, []);
+  });
+
+  await t.test('candidate binds its initial snapshot to signed ownership and refuses a visible workspace', async () => {
+    const hidden = fixture('candidate-hidden', {}, candidate);
+    assert.equal((await hidden.prepare()).verified, true);
+    assert.deepEqual(hidden.snapshots, [{ signed: true, visible: false }]);
+    const visible = fixture('candidate-visible', { visibleAfterRule: true }, candidate);
+    await assert.rejects(visible.prepare, /workspace is visible/);
+    assert.deepEqual(visible.snapshots, []);
   });
 });
