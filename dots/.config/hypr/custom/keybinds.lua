@@ -24,6 +24,16 @@ end
 hl.bind("CTRL + SUPER + SHIFT + S", hl.dsp.workspace.toggle_special("spotify"),
     { description = "Spotify: Toggle window" })
 
+-- Exit the desktop process if ChatGPT stops responding to window close requests.
+hl.bind("SUPER + SHIFT + Q", function()
+    local window = hl.get_active_window()
+    if window and window.class:lower() == "chatgpt" and window.pid > 0 then
+        local command = [[test "$(readlink /proc/%d/exe)" = /usr/lib/chatgpt/ChatGPT]] ..
+            " && exec /usr/bin/kill --timeout 2000 KILL --signal TERM %d"
+        hl.exec_cmd(command:format(window.pid, window.pid))
+    end
+end, { description = "ChatGPT: Force quit focused app" })
+
 -- Emergency exit if the passwordless QuickShell lock overlay stops responding.
 -- Killing the shell removes the overlay; the compositor remains unlocked.
 hl.bind("CTRL + ALT + SUPER + Escape",
