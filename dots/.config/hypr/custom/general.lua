@@ -39,6 +39,10 @@ hl.animation({
     style = "slidevert"
 })
 
+if is_file_exists(HOME .. "/.config/hypr/custom/desktop-displays.lua") then
+    require("custom.desktop-displays")
+end
+
 -- Active laptop streaming geometry must survive generated theme config reparses.
 if is_file_exists(HOME .. "/.cache/laptop-monitor/monitors.lua") then
     dofile(HOME .. "/.cache/laptop-monitor/monitors.lua")

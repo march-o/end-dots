@@ -56,6 +56,7 @@ install_user_config() {
   install -Dm644 "$repo_root/dots/.config/hypr/hyprland/env.lua" "$HOME/.config/hypr/hyprland/env.lua"
   install -Dm644 "$repo_root/dots/.config/hypr/hyprland/execs.lua" "$HOME/.config/hypr/hyprland/execs.lua"
   if [[ "${LAPTOP:-0}" == "0" ]]; then
+    install -Dm644 "$repo_root/sdata/dist-arch/config/desktop-displays.lua" "$HOME/.config/hypr/custom/desktop-displays.lua"
     install -Dm644 "$repo_root/sdata/dist-arch/config/hypridle-pc.conf" "$HOME/.config/hypr/hypridle.conf"
   else
     install -Dm644 "$repo_root/dots/.config/hypr/hypridle.conf" "$HOME/.config/hypr/hypridle.conf"
