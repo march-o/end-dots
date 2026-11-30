@@ -342,7 +342,7 @@ MouseArea {
 
         IconToolbarButton {
             id: screenOffButton
-            onClicked: Quickshell.execDetached(["hyprctl", "dispatch", 'hl.dsp.dpms({ action = "disable" })'])
+            onClicked: root.context.turnOffScreenRequested()
             text: "tv_off"
         }
 

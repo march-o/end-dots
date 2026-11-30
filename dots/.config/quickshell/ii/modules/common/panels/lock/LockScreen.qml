@@ -60,22 +60,40 @@ Scope {
         Quickshell.execDetached([FileUtils.trimFileProtocol(`${Directories.home}/.local/bin/wallpaper-next`), "--random"]);
     }
 
+    function turnOffScreen() {
+        root.screenOffRequested = false;
+        const keepAwake = Config.options.lock.keepAwakeMonitor;
+        if (!keepAwake) {
+            Quickshell.execDetached(["hyprctl", "dispatch", 'hl.dsp.dpms({ action = "disable" })']);
+            return;
+        }
+        Quickshell.execDetached(["hyprctl", "eval", `
+            for _, monitor in ipairs(hl.get_monitors()) do
+                if monitor.description ~= ${JSON.stringify(keepAwake)} then
+                    hl.dispatch(hl.dsp.dpms({ action = "disable", monitor = monitor.name }))
+                end
+            end
+        `]);
+    }
+
+    function requestScreenOff() {
+        if (!GlobalStates.screenLocked) return;
+        root.screenOffRequested = true;
+        root.turnOffScreenWhenReady();
+    }
+
     function turnOffScreenWhenReady() {
         if (!root.screenOffRequested || !GlobalStates.screenLocked) return;
         if (Config.options.lock.security.passwordless) {
             // Let the overlay render before powering off the displays.
             screenOffTimer.restart();
         } else if (lock.secure) {
-            root.screenOffRequested = false;
-            Quickshell.execDetached(["hyprctl", "dispatch", 'hl.dsp.dpms({ action = "disable" })']);
+            root.turnOffScreen();
         }
     }
 
     function lockAndTurnOffScreen() {
-        // Use this shell's lock page, then the same DPMS action as its screen-off button.
-        if (!root.requestLock()) return;
-        root.screenOffRequested = true;
-        root.turnOffScreenWhenReady();
+        if (root.requestLock()) root.requestScreenOff();
     }
 
     Timer {
@@ -84,8 +102,7 @@ Scope {
         repeat: false
         onTriggered: {
             if (!root.screenOffRequested || !GlobalStates.screenLocked || !Config.options.lock.security.passwordless) return;
-            root.screenOffRequested = false;
-            Quickshell.execDetached(["hyprctl", "dispatch", 'hl.dsp.dpms({ action = "disable" })']);
+            root.turnOffScreen();
         }
     }
 
@@ -131,6 +148,7 @@ Scope {
     // https://github.com/quickshell-mirror/quickshell-examples/tree/master/lockscreen
     LockContext {
         id: lockContext
+        onTurnOffScreenRequested: root.requestScreenOff()
 
         Connections {
             target: GlobalStates

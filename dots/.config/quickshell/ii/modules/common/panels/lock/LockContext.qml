@@ -11,6 +11,7 @@ Scope {
     enum ActionEnum { Unlock, Poweroff, Reboot }
 
     signal shouldReFocus()
+    signal turnOffScreenRequested()
     signal unlocked(targetAction: var)
     signal failed()
 

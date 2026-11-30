@@ -254,11 +254,13 @@ configure_quickshell_shell() {
     --argjson night_light_temperature "$DEVICE_NIGHT_LIGHT_TEMPERATURE" \
     --arg night_light_from "$DEVICE_NIGHT_LIGHT_FROM" \
     --arg night_light_to "$DEVICE_NIGHT_LIGHT_TO" \
+    --arg lock_keep_awake_monitor "${DEVICE_LOCK_KEEP_AWAKE_MONITOR:-}" \
     '($existing[0] // {}) |
       .apps.changePassword = "kitty -1 --hold=yes zsh -ic '\''passwd'\''" |
       .apps.update = "kitty -1 --hold=yes zsh -ic '\''pkexec pacman -Syu'\''" |
       .lock.security.passwordless = true |
       .lock.security.unlockKeyring = false |
+      .lock.keepAwakeMonitor = $lock_keep_awake_monitor |
       .lock.blur.radius = 50 |
       .bar.cornerStyle = 1 |
       .bar.workspaces.shown = 12 |
