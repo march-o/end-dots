@@ -20,7 +20,7 @@ hl.window_rule({
 
 -- Keep Spotify on a hidden special workspace, outside numbered workspace navigation.
 hl.window_rule({
-    match = { class = "^Spotify$" },
+    match = { class = "^[Ss]potify$" },
     workspace = "special:spotify silent",
     no_initial_focus = true,
     suppress_event = "activate activatefocus"
