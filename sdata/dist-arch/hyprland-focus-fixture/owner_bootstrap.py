@@ -15,6 +15,7 @@ CAPABILITY_KEYS = (
     "HYPR_FOCUS_FIXTURE_REQUEST", "HYPR_FOCUS_FIXTURE_RECEIPT",
     "HYPR_PENDING_FIXTURE_SOCKET", "HYPR_PENDING_FIXTURE_PIDFD",
 )
+LEASE_KEY = "HYPR_PENDING_FIXTURE_LEASE_PIDFD"
 
 
 def in_fixture():
@@ -45,12 +46,12 @@ def handoff(endpoint, watchdog_pid, descriptors):
     return child_pid
 
 
-def receive(endpoint, controller_pid):
+def receive(endpoint, controller_pid, count):
     """The child validates the launcher PID/UID and consumes its only boot packet."""
     endpoint.settimeout(2)
     endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
     endpoint.sendall(READY)
-    capacity = socket.CMSG_SPACE(CREDENTIALS.size) + socket.CMSG_SPACE(4 * array("i").itemsize)
+    capacity = socket.CMSG_SPACE(CREDENTIALS.size) + socket.CMSG_SPACE(count * array("i").itemsize)
     packet, ancillary, flags, _ = endpoint.recvmsg(len(HANDOFF), capacity, socket.MSG_CMSG_CLOEXEC)
     fds = array("i")
     for level, kind, data in ancillary:
@@ -58,7 +59,7 @@ def receive(endpoint, controller_pid):
             fds.frombytes(data[:len(data) // fds.itemsize * fds.itemsize])
     identity = credentials(ancillary)
     if (packet == HANDOFF and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) and
-            identity and identity[:2] == (controller_pid, os.getuid()) and len(fds) == len(CAPABILITY_KEYS)):
+            identity and identity[:2] == (controller_pid, os.getuid()) and len(fds) == count):
         return fds
     for fd in fds:
         os.close(fd)
@@ -100,15 +101,16 @@ def start(argv):
     assert "--config" in argv and candidate.parent == Path(env["XDG_RUNTIME_DIR"])
     stock = argv.index("--config") + 1
     assert Path(argv[stock]).parent == candidate.parent and candidate != Path(argv[stock])
+    keys = (*CAPABILITY_KEYS, LEASE_KEY) if login_path is not None else CAPABILITY_KEYS
     endpoint = socket.socket(fileno=fd)
     try:
-        fds = receive(endpoint, controller) if opt_in else ()
+        fds = receive(endpoint, controller, len(keys)) if opt_in else ()
     except (OSError, EOFError):
         fds = ()
     finally:
         close_boot(endpoint)
     if fds:
-        for key, capability in zip(CAPABILITY_KEYS, fds, strict=True):
+        for key, capability in zip(keys, fds, strict=True):
             os.set_inheritable(capability, True)
             env[key] = str(capability)
         argv[stock] = str(candidate)

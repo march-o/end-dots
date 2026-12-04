@@ -1,6 +1,6 @@
 # Owner-session launch and withdrawal rehearsal
 
-This rehearsal exercises the installed Arch `start-hyprland` binary, its Hyprland v0.56.2 child, and the installed Quickshell named `ii` entry point inside virtual KWin and bubblewrap. It uses the stock Quickshell supervisor script and private recovery marker. The exact native focus and lock publisher sources are unchanged from `b85acbb5`. The rehearsal's launcher requires the private mount layout and refuses to run in the owner desktop namespace.
+This rehearsal exercises the installed Arch `start-hyprland` binary, its Hyprland v0.56.2 child, and the installed Quickshell named `ii` entry point inside virtual KWin and bubblewrap. It uses the stock Quickshell supervisor script and private recovery marker. The rehearsal's launcher requires the private mount layout and refuses to run in the owner desktop namespace.
 
 ```sh
 focus_rehearsal=$(mktemp -d)
@@ -27,4 +27,4 @@ The crash run checks the other recovery path. Quickshell's overlay disappears wi
 
 The installed binaries and owner-style process layout were exercised in isolation. No host configuration or session was changed. The private fixture does not establish a production SDDM/PAM entry, real seat attachment, or a separately admitted withdrawal handle accessible from outside the live desktop. A future rollout needs an owner-specific opt-in launch profile tied to those paths and an independent revocation/rollback route. It needs a reviewed fallback to the current stock entry if startup fails. Keep the existing desktop and catalogue untouched until that bundle is reviewed. [Host readiness review](HOST-READINESS.md)
 
-The [SDDM profile rehearsal](SDDM-PROFILE.md) keeps the existing session entry and exercises the installed login script, a one-shot owner hook, and an independent pidfd withdrawal command. Its seat and withdrawal admission are still private fixture checks.
+The [SDDM profile rehearsal](SDDM-PROFILE.md) keeps the existing session entry and exercises the installed login script, a one-shot owner hook, and an independent pidfd withdrawal command. It adds a fifth descriptor for fail-closed withdrawal-process liveness and tests both graceful withdrawal and abrupt death with the ordinary lock path. Real login-time seat admission remains open.

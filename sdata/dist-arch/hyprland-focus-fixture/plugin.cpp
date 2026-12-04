@@ -146,9 +146,9 @@ Status resolve(const Selection& selector, Context& result) {
 
 class Fixture {
   public:
-    Fixture(int requests, int receipts, int lockSocket, int ownerHandle, pid_t owner) : requests(requests), receipts(receipts) {
+    Fixture(int requests, int receipts, int lockSocket, int ownerHandle, pid_t owner, int leaseHandle) : requests(requests), receipts(receipts) {
         const auto bump = [this] { ++generation; };
-        lock = std::make_unique<PendingLock>(g_pCompositor->m_wlEventLoop, lockSocket, ownerHandle, owner, bump);
+        lock = std::make_unique<PendingLock>(g_pCompositor->m_wlEventLoop, lockSocket, ownerHandle, owner, leaseHandle, bump);
         auto& events = Event::bus()->m_events;
         for (auto* signal : {&events.monitor.layoutChanged, &events.config.preReload})
             hooks.push_back(signal->listen(bump));
@@ -354,19 +354,19 @@ int fixture_descriptor(const char* key) {
     return fd;
 }
 
-void validate_owner(int ownerHandle, pid_t owner) {
-    std::ifstream details("/proc/self/fdinfo/" + std::to_string(ownerHandle));
+int pidfd_process(int handle) {
+    std::ifstream details("/proc/self/fdinfo/" + std::to_string(handle));
     std::string field;
     while (std::getline(details, field)) {
         if (field.starts_with("Pid:\t")) {
             const auto pid = field.substr(5);
             int reported = -1;
             const auto [end, error] = std::from_chars(pid.data(), pid.data() + pid.size(), reported);
-            if (error == std::errc{} && end == pid.data() + pid.size() && reported == owner)
-                return;
+            if (error == std::errc{} && end == pid.data() + pid.size())
+                return reported;
         }
     }
-    throw std::runtime_error("pending-lock pidfd does not identify the designated shell");
+    throw std::runtime_error("invalid pending-lock pidfd");
 }
 }
 
@@ -379,7 +379,12 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     const int socket = fixture_descriptor("HYPR_PENDING_FIXTURE_SOCKET");
     const int ownerHandle = fixture_descriptor("HYPR_PENDING_FIXTURE_PIDFD");
     const pid_t owner = fixture_number("HYPR_PENDING_FIXTURE_OWNER");
-    validate_owner(ownerHandle, owner);
+    if (pidfd_process(ownerHandle) != owner)
+        throw std::runtime_error("pending-lock pidfd does not identify the designated shell");
+    const int leaseHandle = std::getenv("HYPR_PENDING_FIXTURE_LEASE_PIDFD")
+        ? fixture_descriptor("HYPR_PENDING_FIXTURE_LEASE_PIDFD") : -1;
+    if (leaseHandle >= 0 && pidfd_process(leaseHandle) == owner)
+        throw std::runtime_error("the withdrawal lease must be independent of the designated shell");
     sockaddr_storage local{}, peer{};
     socklen_t localLength = sizeof(local), peerLength = sizeof(peer);
     int type = 0;
@@ -391,7 +396,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         throw std::runtime_error("pending-lock fixture requires an unnamed local socket pair");
     fixture = std::make_unique<Fixture>(inherited_pipe("HYPR_FOCUS_FIXTURE_REQUEST", O_RDONLY),
                                         inherited_pipe("HYPR_FOCUS_FIXTURE_RECEIPT", O_WRONLY),
-                                        socket, ownerHandle, owner);
+                                        socket, ownerHandle, owner, leaseHandle);
     return {"guarded-focus-fixture", "One same-seat exact native Wayland focus in a private fixture", "Martins", "0.1"};
 }
 

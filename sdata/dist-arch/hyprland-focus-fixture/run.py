@@ -9,6 +9,7 @@ from pathlib import Path
 import selectors
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -193,41 +194,46 @@ def check_status(label, receipt, status, flags=0):
     assert (receipt.status, receipt.flags) == (status, flags), (receipt, status, flags)
 
 
-def fixture_quickshell(runtime, env, owner_rollout=False):
-    """Keep the tracked lock implementation and hold only its layer mapping."""
+def fixture_quickshell(runtime, env, owner_rollout=False, instrument=True):
+    """Wire the publisher into the tracked lock implementation."""
     shell = runtime / ("quickshell/ii" if owner_rollout else "shell")
     shutil.copytree("/stock-shell", shell, ignore=shutil.ignore_patterns(".git", "__pycache__", ".qmlls.ini"))
     lock = shell / "modules/common/panels/lock/LockScreen.qml"
     source = lock.read_text()
-    overlay = "visible: GlobalStates.screenLocked && Config.options.lock.security.passwordless"
-    handler = 'target: "lock"'
     member = "property bool screenOffRequested: false"
     startup = "Component.onCompleted: {"
     begin = "function requestLock(): bool {"
     end = "GlobalStates.screenLocked = false"
-    assert all(source.count(marker) == 1 for marker in (overlay, handler, member, startup, begin, end))
-    lock.write_text("import Fixture.FocusPending 1.0\n" + source.replace(
-        overlay, overlay + " && !root.fixtureHoldOverlay").replace(
-        handler,
-        handler + """
+    assert all(source.count(marker) == 1 for marker in (member, startup, begin, end))
+    source = "import Fixture.FocusPending 1.0\n" + source.replace(
+        member, member + "\n    LockPublisher { id: pendingPublisher }"
+    ).replace(startup, startup + "\n        if (!GlobalStates.screenLocked) pendingPublisher.initialize();"
+    ).replace(begin, begin + """
+        if (Config.options.lock.security.passwordless && !GlobalStates.screenLocked)
+            pendingPublisher.begin();
+""").replace(end, end + """
+        const cycle = pendingPublisher.activeCycle();
+        Qt.callLater(() => {
+            if (!GlobalStates.screenLocked) pendingPublisher.end(cycle);
+        });
+""")
+    if instrument:
+        overlay = "visible: GlobalStates.screenLocked && Config.options.lock.security.passwordless"
+        handler = 'target: "lock"'
+        assert all(source.count(marker) == 1 for marker in (overlay, handler))
+        source = source.replace(overlay, overlay + " && !root.fixtureHoldOverlay").replace(
+            handler, handler + """
         function fixtureAllowOverlay(): void { root.fixtureHoldOverlay = false; }
         function fixtureReplayPreviousEnd(): bool { return pendingPublisher.replayPreviousEndForFixture(); }
         function fixtureEndOldCycle(): bool { return pendingPublisher.endOldCycleForFixture(); }
         function fixtureBeginWasAcknowledged(): bool { return root.fixtureBeginAcknowledged; }
         function fixtureBeginMilliseconds(): real { return pendingPublisher.beginRoundTripMsForFixture(); }
 """,
-    ).replace(member, member + "\n    property bool fixtureHoldOverlay: true"
-              "\n    property bool fixtureBeginAcknowledged: false\n    LockPublisher { id: pendingPublisher }"
-    ).replace(startup, startup + "\n        if (!GlobalStates.screenLocked) pendingPublisher.initialize();"
-    ).replace(begin, begin + """
-        if (Config.options.lock.security.passwordless && !GlobalStates.screenLocked)
-            root.fixtureBeginAcknowledged = pendingPublisher.begin();
-""").replace(end, end + """
-        const cycle = pendingPublisher.activeCycle();
-        Qt.callLater(() => {
-            if (!GlobalStates.screenLocked) pendingPublisher.end(cycle);
-        });
-"""))
+        ).replace(member, member + "\n    property bool fixtureHoldOverlay: true"
+                  "\n    property bool fixtureBeginAcknowledged: false"
+        ).replace("            pendingPublisher.begin();",
+                  "            root.fixtureBeginAcknowledged = pendingPublisher.begin();")
+    lock.write_text(source)
     config = runtime / "illogical-impulse/config.json"
     config.parent.mkdir()
     config.write_text(json.dumps({
@@ -353,26 +359,65 @@ def test_pending_handshake(work, channel, env, shell, shell_env, owner, attacker
             check_status("native unlock cannot re-arm an absent publisher", focus(1), Status.LOCK_UNKNOWN)
 
 
-def test_channel_loss(channel, env, shell, shell_env, owner, publisher_socket, independent=False, lease_record=None):
+def check_passwordless_lock(env, ipc, shell_env, owner, while_locked):
+    assert command(stock_idle(), env) == "ok"
+    wait_for(lambda: layer_present(env) and command([*ipc, "isActive"], shell_env) == "true",
+             "stock passwordless lock", owner)
+    assert not lock_state(env)
+    while_locked()
+    command([*ipc, "deactivate"], shell_env)
+    wait_for(lambda: not layer_present(env), "stock unlock", owner)
+    assert command([*ipc, "isActive"], shell_env) == "false" and not lock_state(env)
+
+
+def test_sddm_lease(channel, env, shell, shell_env, owner, publisher_socket, lease, record, abrupt):
     ipc = ["qs", "-p", shell, "ipc", "call", "lock"]
-    if lease_record is not None:
-        fd = publisher_socket.fileno()
-        with process(["/usr/bin/python3", "/source/sddm_profile.py", "--lease", str(fd), lease_record],
-                     Path("/work/withdrawal-process.log"), {"PATH": "/usr/bin"}, pass_fds=(fd,)) as lease:
-            wait_for(lease_record.is_file, "independent owner withdrawal record", lease)
-            real = json.loads(lease_record.read_text())
-            stale = lease_record.with_name("stale-withdraw.json")
-            sddm_profile.write_private(stale, real | {"start_ticks": real["start_ticks"] + 1})
-            refused = subprocess.run(["/usr/bin/python3", "/source/sddm_profile.py", "--withdraw", stale],
-                                     env={"PATH": "/usr/bin"}, capture_output=True, timeout=4)
-            assert refused.returncode != 0 and lease.poll() is None
-            assert channel.request(1).status != Status.LOCK_UNKNOWN
-            print("Independent withdrawal rejected a stale identity without disabling focus.", flush=True)
-            # The withdrawing process has no desktop or session environment.
-            print(command(["/usr/bin/python3", "/source/sddm_profile.py", "--withdraw", lease_record],
-                          {"PATH": "/usr/bin"}), flush=True)
-            assert lease.wait(timeout=3) == 0
-    elif independent:
+    stripped = {"PATH": "/usr/bin"}
+    identity = json.loads(record.read_text())
+    stale = record.with_name("stale-withdraw.json")
+    sddm_profile.write_private(stale, identity | {"start_ticks": identity["start_ticks"] + 1})
+    withdraw = ["/usr/bin/python3", "/source/sddm_profile.py", "--withdraw"]
+    refused = subprocess.run([*withdraw, stale], env=stripped, capture_output=True, timeout=4)
+    assert refused.returncode != 0 and lease.poll() is None
+    print("Independent withdrawal rejected a stale identity.", flush=True)
+
+    check_passwordless_lock(env, ipc, shell_env, owner, lambda: check_status(
+        "integrated stock idle hook guards focus while locked", channel.request(1), Status.LOCK_PENDING))
+    wait_for(lambda: channel.request(1).status == Status.ABSENT, "focus admission after ordinary unlock", owner)
+    with process(["/work/focus-fixture-client", "window", "guard.target"],
+                 Path("/work/lease-probe.log"), env, control=True) as target:
+        ready(target, "mapped")
+        wait_for(lambda: state(env)["app"] == "guard.target", "lease test target", target)
+        with process(["/work/focus-fixture-client", "window", "guard.before"],
+                     Path("/work/lease-prior.log"), env, control=True) as prior:
+            ready(prior, "mapped")
+            before = wait_for(lambda: (view if (view := state(env))["app"] == "guard.before" else None),
+                              "lease test focus baseline", prior)
+            selected = channel.request(1)
+            check_status("prepare before withdrawal", selected, Status.READY)
+            if abrupt:
+                # SIGKILL bypasses the lease's graceful socket shutdown. The
+                # controller and shell both keep their copies of the publisher endpoint.
+                lease.kill()
+                assert lease.wait(timeout=3) == -signal.SIGKILL
+                assert owner.poll() is None and publisher_socket.fileno() >= 0
+                print("Killed only the isolated withdrawal process; publisher and controller endpoint remained open.",
+                      flush=True)
+            else:
+                print(command([*withdraw, record], stripped), flush=True)
+                assert lease.wait(timeout=3) == 0
+            check_status("outstanding activation denied on withdrawal", channel.request(2, ticket=selected.ticket),
+                         Status.LOCK_UNKNOWN)
+            assert state(env) == before
+    check_passwordless_lock(env, ipc, shell_env, owner, lambda: check_status(
+        "stock lock stays usable after withdrawal", channel.request(1), Status.LOCK_UNKNOWN))
+    check_status("ordinary unlock cannot re-arm a withdrawn profile", channel.request(1), Status.LOCK_UNKNOWN)
+    assert owner.poll() is None
+
+
+def test_channel_loss(channel, env, shell, shell_env, owner, publisher_socket, independent=False):
+    ipc = ["qs", "-p", shell, "ipc", "call", "lock"]
+    if independent:
         fd = publisher_socket.fileno()
         subprocess.run(["/source/owner_bootstrap.py", "--withdraw", str(fd)],
                        input=b"withdraw\n", pass_fds=(fd,), check=True, timeout=4)
@@ -625,7 +670,7 @@ def owner_shells(env):
     return [int(entry["pid"]) for entry in json.loads(instances)]
 
 
-def inside(channel_loss=False, owner_rollout=False, stock_fallback=False, sddm_login=False):
+def inside(channel_loss=False, owner_rollout=False, stock_fallback=False, sddm_login=False, lease_death=False):
     work = Path("/work")
     assert work.is_mount() and not Path("/run/user").exists()
     build(work)
@@ -647,7 +692,8 @@ def inside(channel_loss=False, owner_rollout=False, stock_fallback=False, sddm_l
         start_read_fd, start_write_fd = os.pipe2(os.O_CLOEXEC)
         start_read = stack.enter_context(os.fdopen(start_read_fd, "rb"))
         start_write = stack.enter_context(os.fdopen(start_write_fd, "wb"))
-        shell, shell_env = fixture_quickshell(runtime, env, owner_rollout)
+        integrated = sddm_login and (channel_loss or lease_death)
+        shell, shell_env = fixture_quickshell(runtime, env, owner_rollout, instrument=not integrated)
         if stock_fallback:
             relative_lock = "modules/common/panels/lock/LockScreen.qml"
             shutil.copyfile(Path("/stock-shell") / relative_lock, shell / relative_lock)
@@ -699,6 +745,16 @@ hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
                         assert command(["/usr/bin/zsh", "-l", "-c", "command -v Hyprland"], launch_env) == "/usr/bin/Hyprland"
                         login_path = command(["/usr/bin/zsh", "-l", "-c", "printenv PATH"], launch_env).encode()
                         assert (profile / "arm").is_file()
+                        lease_record = profile / "withdraw.json"
+                        fd = publisher_socket.fileno()
+                        lease = stack.enter_context(process(
+                            ["/usr/bin/python3", "/source/sddm_profile.py", "--lease", str(fd), lease_record],
+                            work / "withdrawal-process.log", {"PATH": "/usr/bin"}, pass_fds=(fd,),
+                        ))
+                        wait_for(lambda: lease_record.is_file() and lease_record.stat().st_size,
+                                 "independent owner withdrawal record", lease)
+                        lease_fd = stack.enter_context(os.fdopen(os.pidfd_open(lease.pid), "rb"))
+                        descriptors += (lease_fd.fileno(),)
                     launcher = ["/usr/share/sddm/scripts/wayland-session", "/usr/bin/start-hyprland"]
                 boot_controller, boot_child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
                 with boot_controller, boot_child:
@@ -744,6 +800,8 @@ hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
                 child_env = Path(f"/proc/{nested_pid}/environ").read_bytes().split(b"\0")
                 assert b"PATH=" + login_path in child_env
                 assert not any(item.startswith(b"HYPR_OWNER_FIXTURE_SDDM_PATH=") for item in child_env)
+                assert not any(item.startswith(os.fsencode(owner_bootstrap.LEASE_KEY) + b"=")
+                               for item in Path(f"/proc/{owner.pid}/environ").read_bytes().split(b"\0"))
                 print("The installed SDDM Zsh launcher consumed one arm. An unrelated login kept the stock path. "
                       "The compositor inherited the original PATH.", flush=True)
         if not stock_fallback:
@@ -775,9 +833,11 @@ hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
             return
         wait_for(lambda: channel.request(1).status != Status.LOCK_UNKNOWN,
                  "authenticated publisher initialization", owner)
-        if channel_loss:
-            test_channel_loss(channel, env, shell, shell_env, owner, publisher_socket, owner_rollout,
-                              profile / "withdraw.json" if sddm_login else None)
+        if integrated or channel_loss:
+            if integrated:
+                test_sddm_lease(channel, env, shell, shell_env, owner, publisher_socket, lease, lease_record, lease_death)
+            else:
+                test_channel_loss(channel, env, shell, shell_env, owner, publisher_socket, owner_rollout)
             test_rollback(work, channel, env, shell, shell_env, owner, compositor, config)
         else:
             test(work, stack, channel, env)
@@ -804,19 +864,21 @@ def main():
         run_publisher(int(sys.argv[2]), sys.argv[3])
         return 2
     flags = set(sys.argv[2:])
-    known = {"--channel-loss", "--owner-rollout", "--stock-fallback", "--sddm-profile"}
+    known = {"--channel-loss", "--owner-rollout", "--stock-fallback", "--sddm-profile", "--lease-death"}
     channel_loss, owner_rollout, stock_fallback = (flag in flags for flag in
                                                    ("--channel-loss", "--owner-rollout", "--stock-fallback"))
     sddm_login = "--sddm-profile" in flags
+    lease_death = "--lease-death" in flags
     valid_flags = (len(flags) == len(sys.argv[2:]) and flags <= known and
                    (not stock_fallback or owner_rollout and not channel_loss) and
+                   (not lease_death or sddm_login and not stock_fallback and not channel_loss) and
                    (not sddm_login or owner_rollout))
     if valid_flags and len(sys.argv) >= 2 and sys.argv[1] == "--inside":
-        inside(channel_loss, owner_rollout, stock_fallback, sddm_login)
+        inside(channel_loss, owner_rollout, stock_fallback, sddm_login, lease_death)
         return 0
     if not valid_flags or len(sys.argv) < 2 or not (output := Path(sys.argv[1]).absolute()).is_dir() or any(output.iterdir()):
         print(f"Usage: {sys.argv[0]} EMPTY_EVIDENCE_DIRECTORY [--owner-rollout [--sddm-profile]] "
-              "[--channel-loss | --stock-fallback]", file=sys.stderr)
+              "[--channel-loss | --stock-fallback | --lease-death]", file=sys.stderr)
         return 2
     repo = SOURCE.parents[2]
     for tool in ("bwrap", "dbus-run-session", "kwin_wayland", "Hyprland", "hyprctl",

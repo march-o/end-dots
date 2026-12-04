@@ -16,14 +16,16 @@
 // other endpoint belongs to the designated shell PID, tracked by a pidfd.
 class PendingLock {
   public:
-    PendingLock(wl_event_loop* loop, int socket, int ownerHandle, pid_t owner, std::function<void()> changed) :
-        socket(socket), ownerHandle(ownerHandle), owner(owner), changed(std::move(changed)) {
+    PendingLock(wl_event_loop* loop, int socket, int ownerHandle, pid_t owner, int leaseHandle, std::function<void()> changed) :
+        socket(socket), ownerHandle(ownerHandle), leaseHandle(leaseHandle), owner(owner), changed(std::move(changed)) {
         const int yes = 1;
         if (setsockopt(socket, SOL_SOCKET, SO_PASSCRED, &yes, sizeof(yes)) == 0) {
             channelSource = wl_event_loop_add_fd(loop, socket, WL_EVENT_READABLE, &handleEvent, this);
             ownerSource = wl_event_loop_add_fd(loop, ownerHandle, WL_EVENT_READABLE, &handleEvent, this);
+            if (leaseHandle >= 0)
+                leaseSource = wl_event_loop_add_fd(loop, leaseHandle, WL_EVENT_READABLE, &handleEvent, this);
         }
-        if (!channelSource || !ownerSource)
+        if (!channelSource || !ownerSource || (leaseHandle >= 0 && !leaseSource))
             closeChannel();
     }
 
@@ -34,7 +36,7 @@ class PendingLock {
         // even when the focus FD callback ran before the publisher FD callback.
         if (socket < 0)
             return state;
-        if (!ownerAlive()) {
+        if (!peersAlive()) {
             closeChannel();
             return state;
         }
@@ -50,10 +52,12 @@ class PendingLock {
   private:
     int socket;
     int ownerHandle;
+    int leaseHandle;
     const pid_t owner;
     std::function<void()> changed;
     wl_event_source* channelSource = nullptr;
     wl_event_source* ownerSource = nullptr;
+    wl_event_source* leaseSource = nullptr;
     LockWire::State state = LockWire::State::unknown;
     uint64_t lastSerial = 0;
     uint64_t activeCycle = 0;
@@ -63,9 +67,10 @@ class PendingLock {
         return 0;
     }
 
-    bool ownerAlive() const {
-        pollfd fd{.fd = ownerHandle, .events = POLLIN, .revents = 0};
-        return poll(&fd, 1, 0) == 0;
+    bool peersAlive() const {
+        pollfd fds[] = {{.fd = ownerHandle, .events = POLLIN, .revents = 0},
+                        {.fd = leaseHandle, .events = POLLIN, .revents = 0}};
+        return poll(fds, 2, 0) == 0;
     }
 
     void update(LockWire::State next) {
@@ -81,10 +86,14 @@ class PendingLock {
             wl_event_source_remove(std::exchange(channelSource, nullptr));
         if (ownerSource)
             wl_event_source_remove(std::exchange(ownerSource, nullptr));
+        if (leaseSource)
+            wl_event_source_remove(std::exchange(leaseSource, nullptr));
         if (socket >= 0)
             close(std::exchange(socket, -1));
         if (ownerHandle >= 0)
             close(std::exchange(ownerHandle, -1));
+        if (leaseHandle >= 0)
+            close(std::exchange(leaseHandle, -1));
     }
 
     bool receiveOne() {
@@ -128,7 +137,7 @@ class PendingLock {
         if (!haveCredentials || sender.pid != owner || sender.uid != getuid() ||
             otherControl || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)))
             return true;
-        if (!ownerAlive()) {
+        if (!peersAlive()) {
             closeChannel();
             return false;
         }

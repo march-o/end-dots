@@ -66,20 +66,10 @@ def start_ticks(pid):
 
 
 def lease(fd, record):
-    requested = False
-
-    def request(_signal, _frame):
-        nonlocal requested
-        requested = True
-
-    signal.signal(signal.SIGUSR1, request)
-    signal.signal(signal.SIGTERM, request)
-    write_private(record, {"pid": os.getpid(), "start_ticks": start_ticks(os.getpid()), "intent": INTENT})
-    # Wait using a signal set so a withdrawal just before the wait cannot be lost.
     signals = {signal.SIGUSR1, signal.SIGTERM}
     signal.pthread_sigmask(signal.SIG_BLOCK, signals)
-    if not requested:
-        signal.sigwait(signals)
+    write_private(record, {"pid": os.getpid(), "start_ticks": start_ticks(os.getpid()), "intent": INTENT})
+    signal.sigwait(signals)
     with socket.socket(fileno=fd) as endpoint:
         endpoint.shutdown(socket.SHUT_RDWR)
     print("Owner withdrawal process closed the publisher channel.", flush=True)
