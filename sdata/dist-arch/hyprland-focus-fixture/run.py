@@ -9,6 +9,7 @@ from pathlib import Path
 import selectors
 import shlex
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -23,6 +24,7 @@ RECEIPT = struct.Struct("=QQQII")
 SEAT = b"Hyprland"
 VERIFY = 0b1111110
 ATTEMPT = 1
+LOCK_UPDATE = struct.Struct("=QQII")
 
 
 class Status(IntEnum):
@@ -38,6 +40,8 @@ class Status(IntEnum):
     AMBIGUOUS = 10
     UNSUPPORTED = 11
     POSTCONDITION_FAILED = 12
+    LOCK_PENDING = 13
+    LOCK_UNKNOWN = 14
 
 
 @dataclass(frozen=True)
@@ -62,6 +66,15 @@ def build(work):
     command(["g++", "-std=c++23", "-O2", "-shared", "-fPIC", "-pthread", "-Wall", "-Wextra",
              "-Wno-missing-field-initializers", *cflags, SOURCE / "plugin.cpp",
              "-o", work / "guarded-focus-fixture.so"], timeout=45)
+    module = work / "imports/Fixture/FocusPending"
+    module.mkdir(parents=True)
+    (module / "qmldir").write_text("module Fixture.FocusPending\nplugin focuspendingfixture\n")
+    qt_flags = command(["pkg-config", "--cflags", "Qt6Core", "Qt6Qml"]).split()
+    qt_libs = command(["pkg-config", "--libs", "Qt6Core", "Qt6Qml"]).split()
+    command(["/usr/lib/qt6/moc", *qt_flags, SOURCE / "lock-publisher.cpp", "-o", module / "lock-publisher.moc"])
+    command(["g++", "-std=c++23", "-O2", "-shared", "-fPIC", "-Wall", "-Wextra",
+             "-I", module, *qt_flags, SOURCE / "lock-publisher.cpp", *qt_libs,
+             "-o", module / "libfocuspendingfixture.so"], timeout=45)
     protocols = Path("/usr/share/wayland-protocols")
     archives = [
         ("xdg-shell", protocols / "stable/xdg-shell/xdg-shell.xml"),
@@ -187,11 +200,32 @@ def fixture_quickshell(runtime, env):
     overlay = "visible: GlobalStates.screenLocked && Config.options.lock.security.passwordless"
     handler = 'target: "lock"'
     member = "property bool screenOffRequested: false"
-    assert all(source.count(marker) == 1 for marker in (overlay, handler, member))
-    lock.write_text(source.replace(overlay, overlay + " && !root.fixtureHoldOverlay").replace(
+    startup = "Component.onCompleted: {"
+    begin = "function requestLock(): bool {"
+    end = "GlobalStates.screenLocked = false"
+    assert all(source.count(marker) == 1 for marker in (overlay, handler, member, startup, begin, end))
+    lock.write_text("import Fixture.FocusPending 1.0\n" + source.replace(
+        overlay, overlay + " && !root.fixtureHoldOverlay").replace(
         handler,
-        handler + "\n        function fixtureAllowOverlay(): void { root.fixtureHoldOverlay = false; }",
-    ).replace(member, member + "\n    property bool fixtureHoldOverlay: true"))
+        handler + """
+        function fixtureAllowOverlay(): void { root.fixtureHoldOverlay = false; }
+        function fixtureReplayPreviousEnd(): bool { return pendingPublisher.replayPreviousEndForFixture(); }
+        function fixtureEndOldCycle(): bool { return pendingPublisher.endOldCycleForFixture(); }
+        function fixtureBeginWasAcknowledged(): bool { return root.fixtureBeginAcknowledged; }
+        function fixtureBeginMilliseconds(): real { return pendingPublisher.beginRoundTripMsForFixture(); }
+""",
+    ).replace(member, member + "\n    property bool fixtureHoldOverlay: true"
+              "\n    property bool fixtureBeginAcknowledged: false\n    LockPublisher { id: pendingPublisher }"
+    ).replace(startup, startup + "\n        if (!GlobalStates.screenLocked) pendingPublisher.initialize();"
+    ).replace(begin, begin + """
+        if (Config.options.lock.security.passwordless && !GlobalStates.screenLocked)
+            root.fixtureBeginAcknowledged = pendingPublisher.begin();
+""").replace(end, end + """
+        const cycle = pendingPublisher.activeCycle();
+        Qt.callLater(() => {
+            if (!GlobalStates.screenLocked) pendingPublisher.end(cycle);
+        });
+"""))
     config = runtime / "illogical-impulse/config.json"
     config.parent.mkdir()
     config.write_text(json.dumps({
@@ -203,94 +237,134 @@ def fixture_quickshell(runtime, env):
     config_state.parent.mkdir(parents=True)
     config_state.write_text("Focus fixture: already initialized")
     nested_env = env | {"XDG_STATE_HOME": str(runtime / "state"), "QT_QPA_PLATFORM": "wayland",
-                        "QS_NO_RELOAD_POPUP": "1"}
+                        "QML_IMPORT_PATH": "/work/imports", "QS_NO_RELOAD_POPUP": "1"}
     return shell, nested_env
 
 
-def test_lock_compatibility(work, channel, env, runtime):
-    shell, shell_env = fixture_quickshell(runtime, env)
-    ipc = ["qs", "-p", shell, "ipc", "call", "lock"]
-    client = work / "focus-fixture-client"
+def stock_idle():
     idle_command = shlex.split(next(line.partition("=")[2] for line in Path("/stock-idle.conf").read_text().splitlines()
                                     if line.startswith("$lock_cmd =")))
     assert idle_command == ["hyprctl", "dispatch", 'hl.dsp.global("quickshell:lock")']
+    return idle_command
 
-    def layer_present():
-        layers = json.loads(command(["hyprctl", "-j", "layers"], env))
-        return any(layer["namespace"] == "quickshell:passwordlessLock"
-                   for monitor in layers.values() for level in monitor["levels"].values() for layer in level)
 
-    with process(["qs", "--no-color", "-p", shell], work / "quickshell-lock.log", shell_env) as qs:
-        wait_for(lambda: "quickshell:lock" in command(["hyprctl", "globalshortcuts"], env),
-                 "stock Quickshell lock shortcut", qs)
-        with process([client, "window", "guard.overlay.probe"], work / "overlay-probe.log", env, control=True) as target:
-            ready(target, "mapped")
-            baseline = wait_for(lambda: (entry if (entry := state(env))["app"] == "guard.overlay.probe" else None),
-                                "focus baseline after the private shell loads", target)
-            selector = {"app": baseline["app"], "monitor": baseline["monitor"], "workspace": baseline["workspace"]}
+def layer_present(env):
+    layers = json.loads(command(["hyprctl", "-j", "layers"], env))
+    return any(layer["namespace"] == "quickshell:passwordlessLock"
+               for monitor in layers.values() for level in monitor["levels"].values() for layer in level)
 
-            def focus(op, ticket=0):
-                return channel.request(op, ticket=ticket, **selector)
 
-            assert command(idle_command, env) == "ok"
-            wait_for(lambda: command([*ipc, "isActive"], shell_env) == "true", "stock idle lock state", qs)
-            assert not layer_present() and not lock_state(env)
-            # Use an already-focused window to demonstrate admission without a focus move.
-            uncovered = focus(1)
-            check_status("stock passwordless pending is invisible to compositor", uncovered, Status.READY)
-            check_status("known pending gap demonstrated without moving focus",
-                         focus(2, uncovered.ticket), Status.ALREADY_FOCUSED, VERIFY)
-            assert state(env) == baseline
+def test_pending_handshake(work, channel, env, shell, shell_env, owner, attacker):
+    ipc = ["qs", "-p", shell, "ipc", "call", "lock"]
+    client = work / "focus-fixture-client"
+    idle_command = stock_idle()
 
-            command([*ipc, "fixtureAllowOverlay"], shell_env)
-            wait_for(layer_present, "stock passwordless layer registration", qs)
-            rejected = wait_for(lambda: (reply if (reply := focus(1)).status == Status.UNSUPPORTED else None),
-                                "exclusive stock passwordless overlay", qs)
-            assert not lock_state(env)
-            check_status("mapped stock exclusive lock overlay rejects focus", rejected, Status.UNSUPPORTED)
-            command([*ipc, "deactivate"], shell_env)
-            wait_for(lambda: not layer_present(), "normal stock unlock removes the overlay", qs)
-            assert not lock_state(env) and command([*ipc, "isActive"], shell_env) == "false"
-            print("Stock idle lock and ordinary passwordless unlock passed.", flush=True)
+    def selection(app, child):
+        baseline = wait_for(lambda: (entry if (entry := state(env))["app"] == app else None),
+                            "private focus baseline for the pending lock test", child)
+        return baseline, {"app": baseline["app"], "monitor": baseline["monitor"], "workspace": baseline["workspace"]}
 
-            assert command(idle_command, env) == "ok"
-            wait_for(lambda: layer_present() and focus(1).status == Status.UNSUPPORTED,
-                     "mapped stock passwordless overlay for shell-exit comparison", qs)
-            qs.kill()
-            qs.wait(timeout=3)
-            wait_for(lambda: not layer_present(), "passwordless overlay vanishes on shell exit")
-            assert not lock_state(env)
-            print("Stock passwordless shell exit leaves the compositor unlocked.", flush=True)
-
-    with process([client, "window", "guard.native.probe"], work / "native-probe.log", env, control=True) as target:
+    with ExitStack() as targets:
+        target = targets.enter_context(process([client, "window", "guard.overlay.probe"],
+                                               work / "overlay-probe.log", env, control=True))
         ready(target, "mapped")
-        baseline = wait_for(lambda: (entry if (entry := state(env))["app"] == "guard.native.probe" else None),
-                            "focus baseline after the private shell exits", target)
-        selector = {"app": baseline["app"], "monitor": baseline["monitor"], "workspace": baseline["workspace"]}
-        queued = channel.request(1, **selector)
-        check_status("prepare before native lock request", queued, Status.READY)
-        with process([client, "lock", "hold"], work / "native-pending.log", env, control=True) as locker:
+        baseline, selector = selection("guard.overlay.probe", target)
+
+        def focus(op, ticket=0):
+            return channel.request(op, ticket=ticket, **selector)
+
+        queued = focus(1)
+        check_status("prepare before stock idle lock", queued, Status.READY)
+        started = time.perf_counter()
+        assert command(idle_command, env) == "ok"
+        wait_for(lambda: command([*ipc, "isActive"], shell_env) == "true", "stock idle shell lock", owner)
+        assert not layer_present(env) and not lock_state(env)
+        check_status("authenticated pending before overlay rejects a prepared focus",
+                     focus(2, queued.ticket), Status.LOCK_PENDING)
+        assert state(env) == baseline
+        print(f"Nested idle command through pending rejection: {1000 * (time.perf_counter() - started):.2f} ms",
+              flush=True)
+        assert command([*ipc, "fixtureBeginWasAcknowledged"], shell_env) == "true"
+        begin_ms = float(command([*ipc, "fixtureBeginMilliseconds"], shell_env))
+        print(f"Nested pre-lock publisher acknowledgement: {begin_ms:.2f} ms", flush=True)
+        command([*ipc, "fixtureAllowOverlay"], shell_env)
+        wait_for(lambda: layer_present(env), "stock passwordless layer registration", owner)
+        check_status("stock overlay remains protected", focus(1), Status.LOCK_PENDING)
+
+        command([*ipc, "deactivate"], shell_env)
+        wait_for(lambda: not layer_present(env), "normal stock unlock removes the overlay", owner)
+        assert not lock_state(env) and command([*ipc, "isActive"], shell_env) == "false"
+        after = targets.enter_context(process([client, "window", "guard.overlay.after"],
+                                              work / "overlay-after.log", env, control=True))
+        ready(after, "mapped")
+        baseline, selector = selection("guard.overlay.after", after)
+        eligible = wait_for(lambda: (receipt if (receipt := focus(1)).status == Status.READY else None),
+                            "authenticated normal unlock clears the pending lock", owner)
+        check_status("ordinary unlock restores admission", eligible, Status.READY)
+
+        assert command(idle_command, env) == "ok"
+        wait_for(lambda: layer_present(env), "second stock passwordless overlay", owner)
+        check_status("second overlay remains pending", focus(1), Status.LOCK_PENDING)
+        # The fixture parent deliberately holds a copy of the publisher end.
+        # It has the same UID and wire format but is a different kernel PID.
+        attacker.sendall(LOCK_UPDATE.pack(5, 2, 3, 0))
+        check_status("same-UID forged End cannot clear pending", focus(1), Status.LOCK_PENDING)
+        assert command([*ipc, "fixtureReplayPreviousEnd"], shell_env) == "true"
+        check_status("authenticated replay cannot clear pending", focus(1), Status.LOCK_PENDING)
+        assert command([*ipc, "fixtureEndOldCycle"], shell_env) == "true"
+        check_status("authenticated fresh serial for old cycle cannot clear pending", focus(1), Status.LOCK_PENDING)
+        command([*ipc, "deactivate"], shell_env)
+        wait_for(lambda: not layer_present(env), "second normal stock unlock", owner)
+        assert not lock_state(env) and command([*ipc, "isActive"], shell_env) == "false"
+        # This acknowledgement must succeed even after the rejected packets.
+        third = targets.enter_context(process([client, "window", "guard.overlay.third"],
+                                              work / "overlay-third.log", env, control=True))
+        ready(third, "mapped")
+        _, selector = selection("guard.overlay.third", third)
+        eligible = wait_for(lambda: (receipt if (receipt := focus(1)).status == Status.READY else None),
+                            "fresh genuine unlock after rejected packets", owner)
+        check_status("matching fresh unlock still works after rejected packets", eligible, Status.READY)
+
+        assert command(idle_command, env) == "ok"
+        wait_for(lambda: layer_present(env), "stock passwordless overlay before shell exit", owner)
+        check_status("publisher crash setup is pending", focus(1), Status.LOCK_PENDING)
+        owner.kill()
+        owner.wait(timeout=3)
+        wait_for(lambda: not layer_present(env), "stock passwordless overlay vanishes on shell exit")
+        assert not lock_state(env)
+        check_status("publisher crash disables only guarded focus despite a duplicated socket",
+                     focus(1), Status.LOCK_UNKNOWN)
+        print("Passwordless UI, ordinary idle/unlock, and unlocked compositor on shell exit preserved.", flush=True)
+
+        with process([client, "lock", "hold"], work / "native-precedence.log", env, control=True) as locker:
             ready(locker, "lock-requested")
             assert lock_state(env)
-            check_status("native pending before any lock surface rejects focus",
-                         channel.request(2, ticket=queued.ticket, **selector), Status.LOCKED)
+            check_status("native pending stays authoritative after publisher loss", focus(1), Status.LOCKED)
             locker.stdin.write(b"c")
             locker.stdin.flush()
             ready(locker, "locked")
-            check_status("native secure lock also rejects focus", channel.request(1, **selector), Status.LOCKED)
+            check_status("native lock cannot be bypassed by publisher loss", focus(1), Status.LOCKED)
             locker.stdin.write(b"u")
             locker.stdin.flush()
             ready(locker, "unlocked")
             assert not lock_state(env)
-            print("Native lock pending, secure lock, and ordinary unlock passed.", flush=True)
+            check_status("native unlock cannot re-arm an absent publisher", focus(1), Status.LOCK_UNKNOWN)
 
-    with process([client, "lock"], work / "native-crash.log", env, control=True) as locker:
-        ready(locker, "locked")
-        locker.kill()
-        locker.wait(timeout=3)
-        assert lock_state(env)
-        check_status("native lock owner death still rejects focus", channel.request(1, **selector), Status.LOCKED)
-        print("Native lock persists on owner death. Private compositor teardown is the rollback.", flush=True)
+
+def test_channel_loss(channel, env, shell, shell_env, owner, publisher_socket):
+    ipc = ["qs", "-p", shell, "ipc", "call", "lock"]
+    publisher_socket.shutdown(socket.SHUT_RDWR)
+    check_status("channel loss while shell is alive denies guarded focus", channel.request(1), Status.LOCK_UNKNOWN)
+    command([*ipc, "fixtureAllowOverlay"], shell_env)
+    assert command(stock_idle(), env) == "ok"
+    wait_for(lambda: layer_present(env) and command([*ipc, "isActive"], shell_env) == "true",
+             "stock passwordless lock after channel failure", owner)
+    assert command([*ipc, "fixtureBeginWasAcknowledged"], shell_env) == "false" and not lock_state(env)
+    check_status("lock UI survives with no handshake acknowledgement", channel.request(1), Status.LOCK_UNKNOWN)
+    command([*ipc, "deactivate"], shell_env)
+    wait_for(lambda: not layer_present(env), "stock unlock after channel failure", owner)
+    assert command([*ipc, "isActive"], shell_env) == "false" and not lock_state(env)
+    check_status("ordinary unlock over a broken channel cannot re-arm focus", channel.request(1), Status.LOCK_UNKNOWN)
 
 
 def test(work, stack, channel, env):
@@ -427,7 +501,16 @@ def test(work, stack, channel, env):
     print("All nested focus checks passed.", flush=True)
 
 
-def inside():
+def run_publisher(bootstrap, shell):
+    with os.fdopen(bootstrap, "rb") as control:
+        instance = control.read(128).decode()
+    if not instance.startswith(VERSION + "_") or not Path("/work").is_mount() or Path("/run/user").exists():
+        raise RuntimeError("publisher launch must name the pinned nested compositor")
+    env = os.environ | {"WAYLAND_DISPLAY": "wayland-2", "HYPRLAND_INSTANCE_SIGNATURE": instance}
+    os.execve("/usr/bin/qs", ["qs", "--no-color", "-p", shell], env)
+
+
+def inside(channel_loss=False):
     work = Path("/work")
     assert work.is_mount() and not Path("/run/user").exists()
     build(work)
@@ -442,6 +525,21 @@ def inside():
         wait_for(lambda: (runtime / "wayland-1").is_socket(), "virtual KWin socket", kwin)
         channel = Channel()
         stack.callback(channel.close)
+        server_socket, publisher_socket = socket.socketpair(
+            socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC)
+        stack.enter_context(server_socket)
+        stack.enter_context(publisher_socket)
+        start_read_fd, start_write_fd = os.pipe2(os.O_CLOEXEC)
+        start_read = stack.enter_context(os.fdopen(start_read_fd, "rb"))
+        start_write = stack.enter_context(os.fdopen(start_write_fd, "wb"))
+        shell, shell_env = fixture_quickshell(runtime, env)
+        owner = stack.enter_context(process(
+            ["python3", "/source/run.py", "--publisher", str(start_read_fd), shell],
+            work / "quickshell-lock.log",
+            shell_env | {"QUICKSHELL_PENDING_FIXTURE_SOCKET": str(publisher_socket.fileno())},
+            pass_fds=(start_read_fd, publisher_socket.fileno()),
+        ))
+        start_read.close()
         config = runtime / "hyprland.lua"
         config.write_text("""hl.config({
   misc = { disable_hyprland_logo = true, disable_splash_rendering = true },
@@ -451,28 +549,52 @@ def inside():
 hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
 hl.plugin.load("/work/guarded-focus-fixture.so")
 """)
-        compositor = stack.enter_context(process(
-            ["Hyprland", "--config", config], work / "hyprland.log",
-            env | {"WAYLAND_DISPLAY": "wayland-1", "HYPR_FOCUS_FIXTURE_REQUEST": str(channel.request_read),
-                   "HYPR_FOCUS_FIXTURE_RECEIPT": str(channel.receipt_write)},
-            pass_fds=(channel.request_read, channel.receipt_write),
-        ))
+        owner_handle = os.pidfd_open(owner.pid)
+        try:
+            compositor = stack.enter_context(process(
+                ["Hyprland", "--config", config], work / "hyprland.log",
+                env | {"WAYLAND_DISPLAY": "wayland-1", "HYPR_FOCUS_FIXTURE_REQUEST": str(channel.request_read),
+                       "HYPR_FOCUS_FIXTURE_RECEIPT": str(channel.receipt_write),
+                       "HYPR_PENDING_FIXTURE_SOCKET": str(server_socket.fileno()),
+                       "HYPR_PENDING_FIXTURE_PIDFD": str(owner_handle), "HYPR_PENDING_FIXTURE_OWNER": str(owner.pid)},
+                pass_fds=(channel.request_read, channel.receipt_write, server_socket.fileno(), owner_handle),
+            ))
+        finally:
+            os.close(owner_handle)
+        server_socket.close()
         channel.release_server_ends()
         wait_for(lambda: (runtime / "wayland-2").is_socket(), "nested Hyprland socket", compositor)
         instance = wait_for(lambda: signature(runtime), "nested Hyprland CLI socket", compositor)
         env |= {"WAYLAND_DISPLAY": "wayland-2", "HYPRLAND_INSTANCE_SIGNATURE": instance}
+        shell_env |= {"WAYLAND_DISPLAY": "wayland-2", "HYPRLAND_INSTANCE_SIGNATURE": instance}
         assert json.loads(command(["hyprctl", "-j", "version"], env))["commit"] == VERSION
         print("Nested Hyprland " + VERSION, flush=True)
-        test(work, stack, channel, env)
-        test_lock_compatibility(work, channel, env, runtime)
+        check_status("focus denied before authenticated initialization", channel.request(1), Status.LOCK_UNKNOWN)
+        publisher_socket.sendall(LOCK_UPDATE.pack(1, 0, 1, 0))
+        check_status("same-UID forged Hello cannot establish unlocked", channel.request(1), Status.LOCK_UNKNOWN)
+        start_write.write(instance.encode())
+        start_write.close()
+        wait_for(lambda: "quickshell:lock" in command(["hyprctl", "globalshortcuts"], env),
+                 "stock Quickshell lock publisher", owner)
+        wait_for(lambda: channel.request(1).status != Status.LOCK_UNKNOWN,
+                 "authenticated publisher initialization", owner)
+        if channel_loss:
+            test_channel_loss(channel, env, shell, shell_env, owner, publisher_socket)
+        else:
+            test(work, stack, channel, env)
+            test_pending_handshake(work, channel, env, shell, shell_env, owner, publisher_socket)
 
 
 def main():
-    if len(sys.argv) == 2 and sys.argv[1] == "--inside":
-        inside()
+    if len(sys.argv) == 4 and sys.argv[1] == "--publisher":
+        run_publisher(int(sys.argv[2]), sys.argv[3])
+        return 2
+    channel_loss = len(sys.argv) == 3 and sys.argv[2] == "--channel-loss"
+    if len(sys.argv) == 2 + channel_loss and sys.argv[1] == "--inside":
+        inside(channel_loss)
         return 0
-    if len(sys.argv) != 2 or not (output := Path(sys.argv[1]).absolute()).is_dir() or any(output.iterdir()):
-        print(f"Usage: {sys.argv[0]} EMPTY_EVIDENCE_DIRECTORY", file=sys.stderr)
+    if len(sys.argv) != 2 + channel_loss or not (output := Path(sys.argv[1]).absolute()).is_dir() or any(output.iterdir()):
+        print(f"Usage: {sys.argv[0]} EMPTY_EVIDENCE_DIRECTORY [--channel-loss]", file=sys.stderr)
         return 2
     repo = SOURCE.parents[2]
     for tool in ("bwrap", "dbus-run-session", "kwin_wayland", "Hyprland", "hyprctl",
@@ -493,7 +615,8 @@ def main():
         args += ["--dev-bind", str(render), str(render)]
     trace = output / "receipts.log"
     with trace.open("w") as logfile:
-        run = subprocess.run(args + ["dbus-run-session", "--", "python3", "/source/run.py", "--inside"],
+        run = subprocess.run(args + ["dbus-run-session", "--", "python3", "/source/run.py", "--inside"]
+                             + (["--channel-loss"] if channel_loss else []),
                              stdout=logfile, stderr=subprocess.STDOUT, timeout=105)
     print(trace.read_text(), end="")
     return run.returncode

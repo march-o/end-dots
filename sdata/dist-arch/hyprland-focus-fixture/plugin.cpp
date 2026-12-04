@@ -1,4 +1,5 @@
 #include "protocol.hpp"
+#include "pending-lock.hpp"
 
 #include <hyprland/src/Compositor.hpp>
 #include <hyprland/src/config/ConfigValue.hpp>
@@ -21,6 +22,7 @@
 #include <chrono>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
 #include <poll.h>
 #include <signal.h>
 #include <stdexcept>
@@ -144,8 +146,9 @@ Status resolve(const Selection& selector, Context& result) {
 
 class Fixture {
   public:
-    Fixture(int requests, int receipts) : requests(requests), receipts(receipts) {
+    Fixture(int requests, int receipts, int lockSocket, int ownerHandle, pid_t owner) : requests(requests), receipts(receipts) {
         const auto bump = [this] { ++generation; };
+        lock = std::make_unique<PendingLock>(g_pCompositor->m_wlEventLoop, lockSocket, ownerHandle, owner, bump);
         auto& events = Event::bus()->m_events;
         for (auto* signal : {&events.monitor.layoutChanged, &events.config.preReload})
             hooks.push_back(signal->listen(bump));
@@ -184,6 +187,7 @@ class Fixture {
     Ticket ticket;
     std::vector<CHyprSignalListener> hooks;
     std::vector<CHyprSignalListener> ticketHooks;
+    std::unique_ptr<PendingLock> lock;
 
     void closeChannel() {
         if (source)
@@ -194,7 +198,18 @@ class Fixture {
             close(std::exchange(receipts, -1));
     }
 
+    Status lockStatus() {
+        if (g_pSessionLockManager->isSessionLocked())
+            return Status::locked;
+        switch (lock->current()) {
+            case LockWire::State::unlocked: return Status::ready;
+            case LockWire::State::pending: return Status::lock_pending;
+            default: return Status::lock_unknown;
+        }
+    }
+
     Receipt dispatch(const Request& request) {
+        const auto lockState = lockStatus();
         Receipt response{request.id, 0, generation, Status::invalid, 0};
         const Selection selector{field(request.seat), field(request.monitor), field(request.app), request.workspace};
         // A ticket cannot be retried, including when rejected before mutation.
@@ -203,8 +218,8 @@ class Fixture {
         if (!request.id || !selector.valid() ||
             (request.operation != Operation::prepare && request.operation != Operation::focus))
             return response;
-        if (g_pSessionLockManager->isSessionLocked()) {
-            response.status = Status::locked;
+        if (lockState != Status::ready) {
+            response.status = lockState;
             return response;
         }
         if (request.operation == Operation::focus &&
@@ -240,6 +255,12 @@ class Fixture {
             return response;
         }
 
+        const auto currentLock = lockStatus();
+        if (currentLock != Status::ready || saved.generation != generation) {
+            response.status = currentLock != Status::ready ? currentLock : Status::stale;
+            response.generation = generation;
+            return response;
+        }
         const auto pointer = Pointer::mgr()->position();
         const auto pointerFocus = g_pSeatManager->m_state.pointerFocus;
         const auto keyboard = g_pSeatManager->m_keyboard;
@@ -313,6 +334,40 @@ int inherited_pipe(const char* key, int access) {
         throw std::runtime_error("could not isolate fixture pipe");
     return fd;
 }
+
+int fixture_number(const char* key) {
+    const char* text = std::getenv(key);
+    if (!text)
+        throw std::runtime_error("missing pending-lock fixture descriptor");
+    int number = -1;
+    const auto end = text + std::strlen(text);
+    const auto [last, error] = std::from_chars(text, end, number);
+    if (error != std::errc{} || last != end || number <= 0)
+        throw std::runtime_error("invalid pending-lock fixture descriptor");
+    return number;
+}
+
+int fixture_descriptor(const char* key) {
+    const int fd = fixture_number(key);
+    if (fd < 3 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0)
+        throw std::runtime_error("could not isolate pending-lock fixture descriptor");
+    return fd;
+}
+
+void validate_owner(int ownerHandle, pid_t owner) {
+    std::ifstream details("/proc/self/fdinfo/" + std::to_string(ownerHandle));
+    std::string field;
+    while (std::getline(details, field)) {
+        if (field.starts_with("Pid:\t")) {
+            const auto pid = field.substr(5);
+            int reported = -1;
+            const auto [end, error] = std::from_chars(pid.data(), pid.data() + pid.size(), reported);
+            if (error == std::errc{} && end == pid.data() + pid.size() && reported == owner)
+                return;
+        }
+    }
+    throw std::runtime_error("pending-lock pidfd does not identify the designated shell");
+}
 }
 
 APICALL EXPORT std::string PLUGIN_API_VERSION() { return HYPRLAND_API_VERSION; }
@@ -321,8 +376,22 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     if (std::string_view(GIT_COMMIT_HASH) != PINNED || HyprlandAPI::getHyprlandVersion(handle).hash != PINNED ||
         std::string_view(__hyprland_api_get_hash()) != __hyprland_api_get_client_hash())
         throw std::runtime_error("Hyprland focus fixture requires the pinned v0.56.2 ABI");
+    const int socket = fixture_descriptor("HYPR_PENDING_FIXTURE_SOCKET");
+    const int ownerHandle = fixture_descriptor("HYPR_PENDING_FIXTURE_PIDFD");
+    const pid_t owner = fixture_number("HYPR_PENDING_FIXTURE_OWNER");
+    validate_owner(ownerHandle, owner);
+    sockaddr_storage local{}, peer{};
+    socklen_t localLength = sizeof(local), peerLength = sizeof(peer);
+    int type = 0;
+    socklen_t typeLength = sizeof(type);
+    if (getsockopt(socket, SOL_SOCKET, SO_TYPE, &type, &typeLength) != 0 || type != SOCK_SEQPACKET ||
+        getsockname(socket, reinterpret_cast<sockaddr*>(&local), &localLength) != 0 || local.ss_family != AF_UNIX ||
+        getpeername(socket, reinterpret_cast<sockaddr*>(&peer), &peerLength) != 0 || peer.ss_family != AF_UNIX ||
+        localLength != sizeof(sa_family_t) || peerLength != sizeof(sa_family_t))
+        throw std::runtime_error("pending-lock fixture requires an unnamed local socket pair");
     fixture = std::make_unique<Fixture>(inherited_pipe("HYPR_FOCUS_FIXTURE_REQUEST", O_RDONLY),
-                                        inherited_pipe("HYPR_FOCUS_FIXTURE_RECEIPT", O_WRONLY));
+                                        inherited_pipe("HYPR_FOCUS_FIXTURE_RECEIPT", O_WRONLY),
+                                        socket, ownerHandle, owner);
     return {"guarded-focus-fixture", "One same-seat exact native Wayland focus in a private fixture", "Martins", "0.1"};
 }
 

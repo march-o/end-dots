@@ -8,7 +8,7 @@ namespace FocusFixture {
 enum class Operation : uint32_t { prepare = 1, focus };
 enum class Status : uint32_t {
     ready = 1, focused, already_focused, invalid, locked, seat_unavailable, outside_context,
-    stale, absent, ambiguous, unsupported, postcondition_failed,
+    stale, absent, ambiguous, unsupported, postcondition_failed, lock_pending, lock_unknown,
 };
 enum Flag : uint32_t {
     focus_attempted = 1, exact_keyboard_focus = 2, same_context = 4,
