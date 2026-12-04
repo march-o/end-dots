@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 
+import owner_bootstrap
 
 SOURCE = Path(__file__).resolve().parent
 VERSION = "efb50993780079460b0cbed1363e2166a2de1d9f"
@@ -191,9 +192,9 @@ def check_status(label, receipt, status, flags=0):
     assert (receipt.status, receipt.flags) == (status, flags), (receipt, status, flags)
 
 
-def fixture_quickshell(runtime, env):
+def fixture_quickshell(runtime, env, owner_rollout=False):
     """Keep the tracked lock implementation and hold only its layer mapping."""
-    shell = runtime / "shell"
+    shell = runtime / ("quickshell/ii" if owner_rollout else "shell")
     shutil.copytree("/stock-shell", shell, ignore=shutil.ignore_patterns(".git", "__pycache__", ".qmlls.ini"))
     lock = shell / "modules/common/panels/lock/LockScreen.qml"
     source = lock.read_text()
@@ -351,9 +352,14 @@ def test_pending_handshake(work, channel, env, shell, shell_env, owner, attacker
             check_status("native unlock cannot re-arm an absent publisher", focus(1), Status.LOCK_UNKNOWN)
 
 
-def test_channel_loss(channel, env, shell, shell_env, owner, publisher_socket):
+def test_channel_loss(channel, env, shell, shell_env, owner, publisher_socket, independent=False):
     ipc = ["qs", "-p", shell, "ipc", "call", "lock"]
-    publisher_socket.shutdown(socket.SHUT_RDWR)
+    if independent:
+        fd = publisher_socket.fileno()
+        subprocess.run(["/source/owner_bootstrap.py", "--withdraw", str(fd)],
+                       input=b"withdraw\n", pass_fds=(fd,), check=True, timeout=4)
+    else:
+        publisher_socket.shutdown(socket.SHUT_RDWR)
     check_status("channel loss while shell is alive denies guarded focus", channel.request(1), Status.LOCK_UNKNOWN)
     command([*ipc, "fixtureAllowOverlay"], shell_env)
     assert command(stock_idle(), env) == "ok"
@@ -367,18 +373,29 @@ def test_channel_loss(channel, env, shell, shell_env, owner, publisher_socket):
     check_status("ordinary unlock over a broken channel cannot re-arm focus", channel.request(1), Status.LOCK_UNKNOWN)
 
 
+def fixture_plugins(env):
+    return {entry["name"] for entry in json.loads(command(["hyprctl", "-j", "plugin", "list"], env))}
+
+
+def remove_fixture_plugin(channel, env, compositor, config):
+    load = 'hl.plugin.load("/work/guarded-focus-fixture.so")\n'
+    original = config.read_text()
+    assert original.count(load) == 1
+    config.write_text(original.replace(load, ""))
+    assert command(["hyprctl", "reload"], env) == "ok"
+    wait_for(lambda: "guarded-focus-fixture" not in fixture_plugins(env), "private compositor plugin removal", compositor)
+    assert os.read(channel.receipt_read, 1) == b""
+    assert compositor.poll() is None
+
+
 def test_rollback(work, channel, env, shell, shell_env, owner, compositor, config):
     """Rehearse removal in the unlocked private session with both processes retained."""
     ipc = ["qs", "-p", shell, "ipc", "call"]
     lock_source = Path("/stock-shell/modules/common/panels/lock/LockScreen.qml")
     lock_target = shell / "modules/common/panels/lock/LockScreen.qml"
-    load = 'hl.plugin.load("/work/guarded-focus-fixture.so")\n'
 
     def health():
         return json.loads(command([*ipc, "shellControl", "health"], shell_env))
-
-    def plugins():
-        return {entry["name"] for entry in json.loads(command(["hyprctl", "-j", "plugin", "list"], env))}
 
     def outputs():
         return {entry["name"]: entry["dpmsStatus"]
@@ -392,7 +409,7 @@ def test_rollback(work, channel, env, shell, shell_env, owner, compositor, confi
         screens = outputs()
         start = health()
         assert start["pid"] == owner.pid and not start["locked"] and not lock_state(env)
-        assert screens and all(screens.values()) and "guarded-focus-fixture" in plugins()
+        assert screens and all(screens.values()) and "guarded-focus-fixture" in fixture_plugins(env)
 
         command([*ipc, "shellControl", "setWatching", "false"], shell_env)
         try:
@@ -406,13 +423,8 @@ def test_rollback(work, channel, env, shell, shell_env, owner, compositor, confi
         assert lock_target.read_bytes() == lock_source.read_bytes()
         assert state(env) == before and outputs() == screens
 
-        original = config.read_text()
-        assert original.count(load) == 1
-        config.write_text(original.replace(load, ""))
-        assert command(["hyprctl", "reload"], env) == "ok"
-        wait_for(lambda: "guarded-focus-fixture" not in plugins(), "private compositor plugin removal", compositor)
-        assert os.read(channel.receipt_read, 1) == b""
-        assert compositor.poll() is None and owner.poll() is None
+        remove_fixture_plugin(channel, env, compositor, config)
+        assert owner.poll() is None
         assert state(env) == before and outputs() == screens and not lock_state(env)
         print("Nested rollback restored stock QML in the same shell PID, unloaded the compositor plugin, "
               "and closed the focus receipt pipe. Focus, cursor, workspace, and output power matched.", flush=True)
@@ -567,10 +579,32 @@ def run_publisher(bootstrap, shell):
     if not instance.startswith(VERSION + "_") or not Path("/work").is_mount() or Path("/run/user").exists():
         raise RuntimeError("publisher launch must name the pinned nested compositor")
     env = os.environ | {"WAYLAND_DISPLAY": "wayland-2", "HYPRLAND_INSTANCE_SIGNATURE": instance}
-    os.execve("/usr/bin/qs", ["qs", "--no-color", "-p", shell], env)
+    named = env.pop("QUICKSHELL_FIXTURE_OWNER_LAUNCH", "") == "1"
+    args = ["-c", "ii", "--no-duplicate"] if named else ["-p", shell]
+    os.execve("/usr/bin/qs", ["qs", "--no-color", *args], env)
 
 
-def inside(channel_loss=False):
+def test_stock_fallback(channel, env, shell, shell_env, owner):
+    ipc = ["qs", "-p", shell, "ipc", "call", "lock"]
+    assert json.loads(command(["hyprctl", "-j", "plugin", "list"], env)) == []
+    assert os.read(channel.receipt_read, 1) == b""
+    assert command(stock_idle(), env) == "ok"
+    wait_for(lambda: layer_present(env) and command([*ipc, "isActive"], shell_env) == "true",
+             "stock idle lock after unavailable bootstrap", owner)
+    command([*ipc, "deactivate"], shell_env)
+    wait_for(lambda: not layer_present(env), "stock unlock after unavailable bootstrap", owner)
+    assert command([*ipc, "isActive"], shell_env) == "false" and not lock_state(env)
+    print("Unavailable owner bootstrap started the stock profile; no focus endpoint; idle lock and unlock passed.", flush=True)
+
+
+def owner_shells(env):
+    instances = command(["qs", "list", "-c", "ii", "--json"], env)
+    if instances.startswith("No running instances"):
+        return []
+    return [int(entry["pid"]) for entry in json.loads(instances)]
+
+
+def inside(channel_loss=False, owner_rollout=False, stock_fallback=False):
     work = Path("/work")
     assert work.is_mount() and not Path("/run/user").exists()
     build(work)
@@ -592,33 +626,60 @@ def inside(channel_loss=False):
         start_read_fd, start_write_fd = os.pipe2(os.O_CLOEXEC)
         start_read = stack.enter_context(os.fdopen(start_read_fd, "rb"))
         start_write = stack.enter_context(os.fdopen(start_write_fd, "wb"))
-        shell, shell_env = fixture_quickshell(runtime, env)
+        shell, shell_env = fixture_quickshell(runtime, env, owner_rollout)
+        if stock_fallback:
+            relative_lock = "modules/common/panels/lock/LockScreen.qml"
+            shutil.copyfile(Path("/stock-shell") / relative_lock, shell / relative_lock)
+        publisher_env = shell_env.copy()
+        if owner_rollout:
+            publisher_env |= {"QUICKSHELL_FIXTURE_OWNER_LAUNCH": "1"}
+        if not stock_fallback:
+            publisher_env |= {"QUICKSHELL_PENDING_FIXTURE_SOCKET": str(publisher_socket.fileno())}
         owner = stack.enter_context(process(
             ["python3", "/source/run.py", "--publisher", str(start_read_fd), shell],
             work / "quickshell-lock.log",
-            shell_env | {"QUICKSHELL_PENDING_FIXTURE_SOCKET": str(publisher_socket.fileno())},
-            pass_fds=(start_read_fd, publisher_socket.fileno()),
+            publisher_env,
+            pass_fds=(start_read_fd,) if stock_fallback else (start_read_fd, publisher_socket.fileno()),
         ))
         start_read.close()
         config = runtime / "hyprland.lua"
-        config.write_text("""hl.config({
+        base_config = """hl.config({
   misc = { disable_hyprland_logo = true, disable_splash_rendering = true },
   input = { follow_mouse = 1 },
   xwayland = { enabled = false }
 })
 hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
-hl.plugin.load("/work/guarded-focus-fixture.so")
-""")
+"""
+        config.write_text(base_config + 'hl.plugin.load("/work/guarded-focus-fixture.so")\n')
         owner_handle = os.pidfd_open(owner.pid)
         try:
-            compositor = stack.enter_context(process(
-                ["Hyprland", "--config", config], work / "hyprland.log",
-                env | {"WAYLAND_DISPLAY": "wayland-1", "HYPR_FOCUS_FIXTURE_REQUEST": str(channel.request_read),
-                       "HYPR_FOCUS_FIXTURE_RECEIPT": str(channel.receipt_write),
-                       "HYPR_PENDING_FIXTURE_SOCKET": str(server_socket.fileno()),
-                       "HYPR_PENDING_FIXTURE_PIDFD": str(owner_handle), "HYPR_PENDING_FIXTURE_OWNER": str(owner.pid)},
-                pass_fds=(channel.request_read, channel.receipt_write, server_socket.fileno(), owner_handle),
-            ))
+            descriptors = (channel.request_read, channel.receipt_write, server_socket.fileno(), owner_handle)
+            launch_env = env | {"WAYLAND_DISPLAY": "wayland-1", "HYPR_PENDING_FIXTURE_OWNER": str(owner.pid)}
+            if owner_rollout:
+                stock = runtime / "stock-hyprland.lua"
+                stock.write_text(base_config)
+                boot_controller, boot_child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
+                with boot_controller, boot_child:
+                    boot_controller.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                    watchdog = stack.enter_context(process(
+                        ["/usr/bin/start-hyprland", "--path", "/source/owner_bootstrap.py", "--", "--config", stock],
+                        work / "hyprland.log",
+                        launch_env | {"HYPR_OWNER_FIXTURE_BOOT_FD": str(boot_child.fileno()),
+                                      "HYPR_OWNER_FIXTURE_CONTROLLER": str(os.getpid()),
+                                      "HYPR_OWNER_FIXTURE_CONFIG": str(config)},
+                        pass_fds=(boot_child.fileno(),),
+                    ))
+                    if stock_fallback:
+                        boot_controller.shutdown(socket.SHUT_RDWR)
+                    else:
+                        nested_pid = owner_bootstrap.handoff(boot_controller, watchdog.pid, descriptors)
+                compositor = watchdog
+            else:
+                compositor = stack.enter_context(process(
+                    ["Hyprland", "--config", config], work / "hyprland.log",
+                    launch_env | dict(zip(owner_bootstrap.CAPABILITY_KEYS, map(str, descriptors), strict=True)),
+                    pass_fds=descriptors,
+                ))
         finally:
             os.close(owner_handle)
         server_socket.close()
@@ -629,37 +690,84 @@ hl.plugin.load("/work/guarded-focus-fixture.so")
         shell_env |= {"WAYLAND_DISPLAY": "wayland-2", "HYPRLAND_INSTANCE_SIGNATURE": instance}
         assert json.loads(command(["hyprctl", "-j", "version"], env))["commit"] == VERSION
         print("Nested Hyprland " + VERSION, flush=True)
-        check_status("focus denied before authenticated initialization", channel.request(1), Status.LOCK_UNKNOWN)
-        publisher_socket.sendall(LOCK_UPDATE.pack(1, 0, 1, 0))
-        check_status("same-UID forged Hello cannot establish unlocked", channel.request(1), Status.LOCK_UNKNOWN)
+        if owner_rollout and not stock_fallback:
+            assert os.path.samefile(f"/proc/{nested_pid}/exe", "/usr/bin/Hyprland")
+            watcher_fds = {os.readlink(fd) for fd in Path(f"/proc/{watchdog.pid}/fd").iterdir()
+                           if fd.is_symlink()}
+            assert os.readlink(f"/proc/self/fd/{channel.receipt_read}") not in watcher_fds
+            print("Authenticated the installed start-hyprland's compositor child; watchdog held no focus receipt writer.",
+                  flush=True)
+        if not stock_fallback:
+            check_status("focus denied before authenticated initialization", channel.request(1), Status.LOCK_UNKNOWN)
+            publisher_socket.sendall(LOCK_UPDATE.pack(1, 0, 1, 0))
+            check_status("same-UID forged Hello cannot establish unlocked", channel.request(1), Status.LOCK_UNKNOWN)
+        marker = runtime / "hypr" / instance / "quickshell-lock-state"
+        if owner_rollout:
+            marker.write_text("pending")
         start_write.write(instance.encode())
         start_write.close()
         wait_for(lambda: "quickshell:lock" in command(["hyprctl", "globalshortcuts"], env),
                  "stock Quickshell lock publisher", owner)
+        if owner_rollout:
+            assert os.path.samefile(f"/proc/{owner.pid}/exe", "/usr/bin/quickshell")
+            wait_for(lambda: marker.read_text() == "unlocked" and owner_shells(shell_env) == [owner.pid],
+                     "named owner shell and stock recovery state", owner)
+            supervisor = stack.enter_context(process(
+                ["/usr/bin/bash", "/stock-quickshell-supervise", "ii", "--session-start"],
+                work / "quickshell-supervise.log",
+                shell_env | {"XDG_SESSION_ID": "isolated-focus-fixture"},
+            ))
+            wait_for(lambda: (marker.parent / "quickshell-supervise.lock").is_file(),
+                     "stock supervisor's nested session lock", supervisor)
+            assert owner_shells(shell_env) == [owner.pid]
+            print("Installed named ii owner shell published unlocked recovery state; stock supervisor sees one shell.", flush=True)
+        if stock_fallback:
+            test_stock_fallback(channel, env, shell, shell_env, owner)
+            return
         wait_for(lambda: channel.request(1).status != Status.LOCK_UNKNOWN,
                  "authenticated publisher initialization", owner)
         if channel_loss:
-            test_channel_loss(channel, env, shell, shell_env, owner, publisher_socket)
+            test_channel_loss(channel, env, shell, shell_env, owner, publisher_socket, owner_rollout)
             test_rollback(work, channel, env, shell, shell_env, owner, compositor, config)
         else:
             test(work, stack, channel, env)
             test_pending_handshake(work, channel, env, shell, shell_env, owner, publisher_socket)
+            if owner_rollout:
+                # The stock supervisor polls five seconds when an instance vanishes.
+                # The marker from the interrupted lock stays locked without a retry.
+                time.sleep(5.2)
+                assert supervisor.poll() is None and marker.read_text() == "locked"
+                assert owner_shells(shell_env) == []
+                print("Authenticated publisher crash retained the stock locked recovery marker and no shell respawned.",
+                      flush=True)
+                relative_lock = "modules/common/panels/lock/LockScreen.qml"
+                shutil.copyfile(Path("/stock-shell") / relative_lock, shell / relative_lock)
+                remove_fixture_plugin(channel, env, compositor, config)
+                assert marker.read_text() == "locked" and owner_shells(shell_env) == [] and not lock_state(env)
+                assert os.path.samefile(f"/proc/{nested_pid}/exe", "/usr/bin/Hyprland")
+                print("Independent rollback restored stock source and closed focus with the publisher absent; "
+                      "the original compositor and stock recovery marker survived.", flush=True)
 
 
 def main():
     if len(sys.argv) == 4 and sys.argv[1] == "--publisher":
         run_publisher(int(sys.argv[2]), sys.argv[3])
         return 2
-    channel_loss = len(sys.argv) == 3 and sys.argv[2] == "--channel-loss"
-    if len(sys.argv) == 2 + channel_loss and sys.argv[1] == "--inside":
-        inside(channel_loss)
+    flags = set(sys.argv[2:])
+    known = {"--channel-loss", "--owner-rollout", "--stock-fallback"}
+    channel_loss, owner_rollout, stock_fallback = (flag in flags for flag in
+                                                   ("--channel-loss", "--owner-rollout", "--stock-fallback"))
+    valid_flags = len(flags) == len(sys.argv[2:]) and flags <= known and (
+        not stock_fallback or owner_rollout and not channel_loss)
+    if valid_flags and len(sys.argv) >= 2 and sys.argv[1] == "--inside":
+        inside(channel_loss, owner_rollout, stock_fallback)
         return 0
-    if len(sys.argv) != 2 + channel_loss or not (output := Path(sys.argv[1]).absolute()).is_dir() or any(output.iterdir()):
-        print(f"Usage: {sys.argv[0]} EMPTY_EVIDENCE_DIRECTORY [--channel-loss]", file=sys.stderr)
+    if not valid_flags or len(sys.argv) < 2 or not (output := Path(sys.argv[1]).absolute()).is_dir() or any(output.iterdir()):
+        print(f"Usage: {sys.argv[0]} EMPTY_EVIDENCE_DIRECTORY [--owner-rollout] [--channel-loss | --stock-fallback]", file=sys.stderr)
         return 2
     repo = SOURCE.parents[2]
     for tool in ("bwrap", "dbus-run-session", "kwin_wayland", "Hyprland", "hyprctl",
-                 "g++", "cc", "pkg-config", "wayland-scanner", "qs"):
+                 "g++", "cc", "pkg-config", "wayland-scanner", "qs", "start-hyprland"):
         if not shutil.which(tool):
             raise RuntimeError(f"Missing fixture dependency: {tool}")
     args = [
@@ -671,13 +779,14 @@ def main():
         "--ro-bind", str(SOURCE), "/source", "--bind", str(output), "/work",
         "--ro-bind", str(repo / "dots/.config/quickshell/ii"), "/stock-shell",
         "--ro-bind", str(repo / "sdata/dist-arch/config/hypridle-pc.conf"), "/stock-idle.conf",
+        "--ro-bind", str(repo / "sdata/dist-arch/bin/quickshell-supervise"), "/stock-quickshell-supervise",
     ]
     for render in sorted(Path("/dev/dri").glob("renderD*")):
         args += ["--dev-bind", str(render), str(render)]
     trace = output / "receipts.log"
     with trace.open("w") as logfile:
         run = subprocess.run(args + ["dbus-run-session", "--", "python3", "/source/run.py", "--inside"]
-                             + (["--channel-loss"] if channel_loss else []),
+                             + sorted(flags),
                              stdout=logfile, stderr=subprocess.STDOUT, timeout=105)
     print(trace.read_text(), end="")
     return run.returncode
