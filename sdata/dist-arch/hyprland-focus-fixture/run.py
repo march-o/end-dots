@@ -17,6 +17,7 @@ import tempfile
 import time
 
 import owner_bootstrap
+import sddm_profile
 
 SOURCE = Path(__file__).resolve().parent
 VERSION = "efb50993780079460b0cbed1363e2166a2de1d9f"
@@ -352,9 +353,26 @@ def test_pending_handshake(work, channel, env, shell, shell_env, owner, attacker
             check_status("native unlock cannot re-arm an absent publisher", focus(1), Status.LOCK_UNKNOWN)
 
 
-def test_channel_loss(channel, env, shell, shell_env, owner, publisher_socket, independent=False):
+def test_channel_loss(channel, env, shell, shell_env, owner, publisher_socket, independent=False, lease_record=None):
     ipc = ["qs", "-p", shell, "ipc", "call", "lock"]
-    if independent:
+    if lease_record is not None:
+        fd = publisher_socket.fileno()
+        with process(["/usr/bin/python3", "/source/sddm_profile.py", "--lease", str(fd), lease_record],
+                     Path("/work/withdrawal-process.log"), {"PATH": "/usr/bin"}, pass_fds=(fd,)) as lease:
+            wait_for(lease_record.is_file, "independent owner withdrawal record", lease)
+            real = json.loads(lease_record.read_text())
+            stale = lease_record.with_name("stale-withdraw.json")
+            sddm_profile.write_private(stale, real | {"start_ticks": real["start_ticks"] + 1})
+            refused = subprocess.run(["/usr/bin/python3", "/source/sddm_profile.py", "--withdraw", stale],
+                                     env={"PATH": "/usr/bin"}, capture_output=True, timeout=4)
+            assert refused.returncode != 0 and lease.poll() is None
+            assert channel.request(1).status != Status.LOCK_UNKNOWN
+            print("Independent withdrawal rejected a stale identity without disabling focus.", flush=True)
+            # The withdrawing process has no desktop or session environment.
+            print(command(["/usr/bin/python3", "/source/sddm_profile.py", "--withdraw", lease_record],
+                          {"PATH": "/usr/bin"}), flush=True)
+            assert lease.wait(timeout=3) == 0
+    elif independent:
         fd = publisher_socket.fileno()
         subprocess.run(["/source/owner_bootstrap.py", "--withdraw", str(fd)],
                        input=b"withdraw\n", pass_fds=(fd,), check=True, timeout=4)
@@ -556,6 +574,9 @@ def test(work, stack, channel, env):
     assert focused["app"] == "guard.target" and focused["address"] != current["address"]
     assert {k: focused[k] for k in ("monitor", "workspace", "cursor")} == {k: current[k] for k in ("monitor", "workspace", "cursor")}
     check_status("single-use receipt ticket", req(2, ticket=selected.ticket), Status.STALE)
+    # A QML layer can publish a final rule update after the real focus.
+    # Let the fixture settle before preparing a new no-op transaction.
+    time.sleep(0.25)
     selected = req(1)
     check_status("prepare already-active window", selected, Status.READY)
     check_status("already focused is a no-op", req(2, ticket=selected.ticket), Status.ALREADY_FOCUSED, VERIFY)
@@ -604,7 +625,7 @@ def owner_shells(env):
     return [int(entry["pid"]) for entry in json.loads(instances)]
 
 
-def inside(channel_loss=False, owner_rollout=False, stock_fallback=False):
+def inside(channel_loss=False, owner_rollout=False, stock_fallback=False, sddm_login=False):
     work = Path("/work")
     assert work.is_mount() and not Path("/run/user").exists()
     build(work)
@@ -658,16 +679,37 @@ hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
             if owner_rollout:
                 stock = runtime / "stock-hyprland.lua"
                 stock.write_text(base_config)
+                launcher = ["/usr/bin/start-hyprland", "--path", "/source/owner_bootstrap.py", "--", "--config", stock]
+                if sddm_login:
+                    profile = runtime / "focus-owner"
+                    profile.mkdir(mode=0o700)
+                    (profile / "bin").mkdir(mode=0o700)
+                    (profile / "bin/Hyprland").symlink_to("/source/owner_bootstrap.py")
+                    (runtime / "hypr").mkdir()
+                    (runtime / "hypr/hyprland.lua").write_text(base_config)
+                    (runtime / ".zprofile").write_bytes(Path("/source/sddm-profile.zsh").read_bytes())
+                    (runtime / ".zprofile").chmod(0o600)
+                    launch_env |= {"SHELL": "/usr/bin/zsh", "ZDOTDIR": str(runtime),
+                                   "XDG_SESSION_TYPE": "wayland", "XDG_SESSION_ID": "isolated-focus-fixture"}
+                    if not stock_fallback:
+                        sddm_profile.write_private(profile / "arm", {
+                            "intent": sddm_profile.INTENT, "uid": os.getuid(),
+                            "expires_ns": time.monotonic_ns() + 60_000_000_000,
+                        })
+                        assert command(["/usr/bin/zsh", "-l", "-c", "command -v Hyprland"], launch_env) == "/usr/bin/Hyprland"
+                        login_path = command(["/usr/bin/zsh", "-l", "-c", "printenv PATH"], launch_env).encode()
+                        assert (profile / "arm").is_file()
+                    launcher = ["/usr/share/sddm/scripts/wayland-session", "/usr/bin/start-hyprland"]
                 boot_controller, boot_child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
                 with boot_controller, boot_child:
                     boot_controller.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
                     watchdog = stack.enter_context(process(
-                        ["/usr/bin/start-hyprland", "--path", "/source/owner_bootstrap.py", "--", "--config", stock],
+                        launcher,
                         work / "hyprland.log",
                         launch_env | {"HYPR_OWNER_FIXTURE_BOOT_FD": str(boot_child.fileno()),
                                       "HYPR_OWNER_FIXTURE_CONTROLLER": str(os.getpid()),
                                       "HYPR_OWNER_FIXTURE_CONFIG": str(config)},
-                        pass_fds=(boot_child.fileno(),),
+                        pass_fds=() if sddm_login and stock_fallback else (boot_child.fileno(),),
                     ))
                     if stock_fallback:
                         boot_controller.shutdown(socket.SHUT_RDWR)
@@ -697,6 +739,13 @@ hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
             assert os.readlink(f"/proc/self/fd/{channel.receipt_read}") not in watcher_fds
             print("Authenticated the installed start-hyprland's compositor child; watchdog held no focus receipt writer.",
                   flush=True)
+            if sddm_login:
+                assert not (profile / "arm").exists() and len(list(profile.glob("consumed-*"))) == 1
+                child_env = Path(f"/proc/{nested_pid}/environ").read_bytes().split(b"\0")
+                assert b"PATH=" + login_path in child_env
+                assert not any(item.startswith(b"HYPR_OWNER_FIXTURE_SDDM_PATH=") for item in child_env)
+                print("The installed SDDM Zsh launcher consumed one arm. An unrelated login kept the stock path. "
+                      "The compositor inherited the original PATH.", flush=True)
         if not stock_fallback:
             check_status("focus denied before authenticated initialization", channel.request(1), Status.LOCK_UNKNOWN)
             publisher_socket.sendall(LOCK_UPDATE.pack(1, 0, 1, 0))
@@ -727,7 +776,8 @@ hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
         wait_for(lambda: channel.request(1).status != Status.LOCK_UNKNOWN,
                  "authenticated publisher initialization", owner)
         if channel_loss:
-            test_channel_loss(channel, env, shell, shell_env, owner, publisher_socket, owner_rollout)
+            test_channel_loss(channel, env, shell, shell_env, owner, publisher_socket, owner_rollout,
+                              profile / "withdraw.json" if sddm_login else None)
             test_rollback(work, channel, env, shell, shell_env, owner, compositor, config)
         else:
             test(work, stack, channel, env)
@@ -754,16 +804,19 @@ def main():
         run_publisher(int(sys.argv[2]), sys.argv[3])
         return 2
     flags = set(sys.argv[2:])
-    known = {"--channel-loss", "--owner-rollout", "--stock-fallback"}
+    known = {"--channel-loss", "--owner-rollout", "--stock-fallback", "--sddm-profile"}
     channel_loss, owner_rollout, stock_fallback = (flag in flags for flag in
                                                    ("--channel-loss", "--owner-rollout", "--stock-fallback"))
-    valid_flags = len(flags) == len(sys.argv[2:]) and flags <= known and (
-        not stock_fallback or owner_rollout and not channel_loss)
+    sddm_login = "--sddm-profile" in flags
+    valid_flags = (len(flags) == len(sys.argv[2:]) and flags <= known and
+                   (not stock_fallback or owner_rollout and not channel_loss) and
+                   (not sddm_login or owner_rollout))
     if valid_flags and len(sys.argv) >= 2 and sys.argv[1] == "--inside":
-        inside(channel_loss, owner_rollout, stock_fallback)
+        inside(channel_loss, owner_rollout, stock_fallback, sddm_login)
         return 0
     if not valid_flags or len(sys.argv) < 2 or not (output := Path(sys.argv[1]).absolute()).is_dir() or any(output.iterdir()):
-        print(f"Usage: {sys.argv[0]} EMPTY_EVIDENCE_DIRECTORY [--owner-rollout] [--channel-loss | --stock-fallback]", file=sys.stderr)
+        print(f"Usage: {sys.argv[0]} EMPTY_EVIDENCE_DIRECTORY [--owner-rollout [--sddm-profile]] "
+              "[--channel-loss | --stock-fallback]", file=sys.stderr)
         return 2
     repo = SOURCE.parents[2]
     for tool in ("bwrap", "dbus-run-session", "kwin_wayland", "Hyprland", "hyprctl",

@@ -82,6 +82,20 @@ def start(argv):
     fd = int(env.pop("HYPR_OWNER_FIXTURE_BOOT_FD"))
     controller = int(env.pop("HYPR_OWNER_FIXTURE_CONTROLLER"))
     candidate = Path(env.pop("HYPR_OWNER_FIXTURE_CONFIG"))
+    login_path = env.pop("HYPR_OWNER_FIXTURE_SDDM_PATH", None)
+    if login_path is not None:
+        env["PATH"] = login_path
+        # start-hyprland resolves Hyprland on PATH for its version probe too.
+        # Release only this child's copy of the rendezvous for that probe.
+        if argv == ["--version-json"]:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            env.pop("HYPR_PENDING_FIXTURE_OWNER", None)
+            os.execve("/usr/bin/Hyprland", ["Hyprland", *argv], env)
+        if "--config" not in argv:
+            argv += ["--config", str(candidate.parent / "stock-hyprland.lua")]
     opt_in = "--safe-mode" not in argv and "--locked" not in argv
     assert "--config" in argv and candidate.parent == Path(env["XDG_RUNTIME_DIR"])
     stock = argv.index("--config") + 1

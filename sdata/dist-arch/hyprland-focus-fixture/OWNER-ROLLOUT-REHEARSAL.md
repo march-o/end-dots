@@ -26,3 +26,5 @@ The crash run checks the other recovery path. Quickshell's overlay disappears wi
 ## Remaining host gate
 
 The installed binaries and owner-style process layout were exercised in isolation. No host configuration or session was changed. The private fixture does not establish a production SDDM/PAM entry, real seat attachment, or a separately admitted withdrawal handle accessible from outside the live desktop. A future rollout needs an owner-specific opt-in launch profile tied to those paths and an independent revocation/rollback route. It needs a reviewed fallback to the current stock entry if startup fails. Keep the existing desktop and catalogue untouched until that bundle is reviewed. [Host readiness review](HOST-READINESS.md)
+
+The [SDDM profile rehearsal](SDDM-PROFILE.md) keeps the existing session entry and exercises the installed login script, a one-shot owner hook, and an independent pidfd withdrawal command. Its seat and withdrawal admission are still private fixture checks.
