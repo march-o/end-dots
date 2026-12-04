@@ -367,6 +367,66 @@ def test_channel_loss(channel, env, shell, shell_env, owner, publisher_socket):
     check_status("ordinary unlock over a broken channel cannot re-arm focus", channel.request(1), Status.LOCK_UNKNOWN)
 
 
+def test_rollback(work, channel, env, shell, shell_env, owner, compositor, config):
+    """Rehearse removal in the unlocked private session with both processes retained."""
+    ipc = ["qs", "-p", shell, "ipc", "call"]
+    lock_source = Path("/stock-shell/modules/common/panels/lock/LockScreen.qml")
+    lock_target = shell / "modules/common/panels/lock/LockScreen.qml"
+    load = 'hl.plugin.load("/work/guarded-focus-fixture.so")\n'
+
+    def health():
+        return json.loads(command([*ipc, "shellControl", "health"], shell_env))
+
+    def plugins():
+        return {entry["name"] for entry in json.loads(command(["hyprctl", "-j", "plugin", "list"], env))}
+
+    def outputs():
+        return {entry["name"]: entry["dpmsStatus"]
+                for entry in json.loads(command(["hyprctl", "-j", "monitors"], env))}
+
+    with process([work / "focus-fixture-client", "window", "guard.rollback.probe"],
+                 work / "rollback-probe.log", env, control=True) as target:
+        ready(target, "mapped")
+        before = wait_for(lambda: (entry if (entry := state(env))["app"] == "guard.rollback.probe" else None),
+                          "private rollback focus baseline", target)
+        screens = outputs()
+        start = health()
+        assert start["pid"] == owner.pid and not start["locked"] and not lock_state(env)
+        assert screens and all(screens.values()) and "guarded-focus-fixture" in plugins()
+
+        command([*ipc, "shellControl", "setWatching", "false"], shell_env)
+        try:
+            shutil.copyfile(lock_source, lock_target)
+        finally:
+            command([*ipc, "shellControl", "setWatching", str(start["watching"]).lower()], shell_env)
+        command([*ipc, "shellControl", "reload"], shell_env)
+        restored = wait_for(lambda: (result if (result := health())["generation"] > start["generation"] else None),
+                            "new same-process stock shell generation", owner)
+        assert restored["pid"] == owner.pid and not restored["locked"]
+        assert lock_target.read_bytes() == lock_source.read_bytes()
+        assert state(env) == before and outputs() == screens
+
+        original = config.read_text()
+        assert original.count(load) == 1
+        config.write_text(original.replace(load, ""))
+        assert command(["hyprctl", "reload"], env) == "ok"
+        wait_for(lambda: "guarded-focus-fixture" not in plugins(), "private compositor plugin removal", compositor)
+        assert os.read(channel.receipt_read, 1) == b""
+        assert compositor.poll() is None and owner.poll() is None
+        assert state(env) == before and outputs() == screens and not lock_state(env)
+        print("Nested rollback restored stock QML in the same shell PID, unloaded the compositor plugin, "
+              "and closed the focus receipt pipe. Focus, cursor, workspace, and output power matched.", flush=True)
+
+        assert command(stock_idle(), env) == "ok"
+        wait_for(lambda: layer_present(env) and command([*ipc, "lock", "isActive"], shell_env) == "true",
+                 "stock lock after rollback", owner)
+        command([*ipc, "lock", "deactivate"], shell_env)
+        wait_for(lambda: not layer_present(env), "stock unlock after rollback", owner)
+        assert command([*ipc, "lock", "isActive"], shell_env) == "false" and not lock_state(env)
+        assert compositor.poll() is None and health()["pid"] == owner.pid
+        print("Stock idle lock and ordinary unlock passed again after nested rollback.", flush=True)
+
+
 def test(work, stack, channel, env):
     client_path = work / "focus-fixture-client"
 
@@ -580,6 +640,7 @@ hl.plugin.load("/work/guarded-focus-fixture.so")
                  "authenticated publisher initialization", owner)
         if channel_loss:
             test_channel_loss(channel, env, shell, shell_env, owner, publisher_socket)
+            test_rollback(work, channel, env, shell, shell_env, owner, compositor, config)
         else:
             test(work, stack, channel, env)
             test_pending_handshake(work, channel, env, shell, shell_env, owner, publisher_socket)

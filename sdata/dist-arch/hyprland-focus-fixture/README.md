@@ -23,6 +23,8 @@ The callback rejects missing and ambiguous matches, disabled or asleep outputs, 
 
 The controller bounds the wait for each receipt to one second. A timeout or `POSTCONDITION_FAILED` is an uncertain outcome. Avoid replay or a compensating focus action. This fixture establishes behavior for the pinned compositor with its fixture configuration and sole plugin. It does not validate interoperability with arbitrary focus hooks or XWayland.
 
+The [host readiness review](HOST-READINESS.md) records the current activation blocker and the in-place rollback rehearsal. The `--channel-loss` run also restores stock Quickshell source, unloads the nested plugin, and repeats the stock idle/unlock path.
+
 ## Authenticated passwordless pending state
 
 The preceding fixture established that Hyprland cannot see the stock passwordless overlay's pending interval and that standard session lock persists on lock-owner death. The new fixture adds a typed publisher only to a temporary copy of the stock Quickshell lock screen. It invokes the existing Arch desktop idle lock command and the existing passwordless unlock handler. A fixture switch can hold the passwordless layer's mapping while the controller tests focus admission. [Quickshell lock source](../../../dots/.config/quickshell/ii/modules/common/panels/lock/LockScreen.qml) · [Desktop idle hook](../config/hypridle-pc.conf) · [Native lock acceptance and unlock](https://github.com/hyprwm/Hyprland/blob/v0.56.2/src/protocols/SessionLock.cpp#L110-L203)
