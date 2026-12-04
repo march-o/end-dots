@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+source_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [[ $# != 1 || ! -d "$1" ]]; then
+    echo "Usage: $0 EXISTING_STAGING_DIRECTORY" >&2
+    exit 2
+fi
+stage="$(cd -- "$1" && pwd)"
+build="$(mktemp -d)"
+trap 'rm -rf -- "$build"' EXIT
+xml="$source_dir/wlr-output-power-management-unstable-v1.xml"
+wayland-scanner client-header "$xml" "$build/output-power-client.h"
+wayland-scanner private-code "$xml" "$build/output-power-protocol.c"
+read -r -a cflags <<< "$(pkg-config --cflags wayland-client)"
+read -r -a libs <<< "$(pkg-config --libs wayland-client)"
+cc -std=c17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I "$build" "${cflags[@]}" \
+    "$source_dir/client.c" "$build/output-power-protocol.c" "${libs[@]}" -o "$build/display-power-wayland"
+install -m755 "$build/display-power-wayland" "$source_dir/display-power" "$stage/"

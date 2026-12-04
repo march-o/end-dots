@@ -7,11 +7,14 @@ import QtQuick
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Hyprland
+import Quickshell.Io
 import Quickshell.Services.Pipewire
 import Quickshell.Services.UPower
 
 Item {
     id: root
+    objectName: "barUtilityButtons"
+    required property string connector
     readonly property var statePalette: localPalette.statePalette
     readonly property color iconColor: localPalette.iconColor
     WallpaperIconColor { id: localPalette; target: root; rightPadding: 40 }
@@ -130,6 +133,43 @@ Item {
             StyledToolTip {
                 extraVisibleCondition: lockScreenButton.hovered
                 text: Translation.tr("Lock and turn off screen")
+            }
+        }
+
+        Loader {
+            Layout.alignment: Qt.AlignVCenter
+            Layout.preferredWidth: BarGeometry.buttonSize
+            Layout.preferredHeight: BarGeometry.buttonSize
+            active: Config.options.bar.utilButtons.showDisplayPowerOff &&
+                /^(DP|eDP|HDMI-[AB]|DVI-[IDA]|VGA|LVDS|DSI|DPI)-[0-9]+(-[0-9]+)*$/.test(root.connector)
+            visible: active
+            sourceComponent: UtilityButton {
+                id: displayPowerButton
+                objectName: "displayPowerOff"
+                readonly property string label: Translation.tr("Turn off display %1").arg(root.connector)
+                enabled: !displayPower.running
+                Accessible.name: label
+                onClicked: displayPower.exec({
+                    command: [FileUtils.trimFileProtocol(Directories.home) + "/.local/bin/display-power",
+                        "off", root.connector]
+                })
+                GlassIcon {
+                    text: displayPower.running ? "sync" : "power_settings_new"
+                    iconSize: BarGeometry.iconSize
+                }
+                property StyledToolTip hoverTip: StyledToolTip {
+                    parent: displayPowerButton
+                    extraVisibleCondition: displayPowerButton.hovered
+                    text: displayPowerButton.label
+                }
+                property Process displayPowerProc: Process {
+                    id: displayPower
+                    onExited: (exitCode, exitStatus) => {
+                        if (exitCode !== 0 || exitStatus !== 0)
+                            Quickshell.execDetached(["notify-send", Translation.tr("Display power"),
+                                Translation.tr("Could not confirm that the selected display is off.")])
+                    }
+                }
             }
         }
 

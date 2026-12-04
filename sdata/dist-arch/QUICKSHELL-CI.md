@@ -47,6 +47,7 @@ Checks cover:
 - Complete production Spotify card/bar captures at 2560×1440/1× and 2880×1800/1.5× (plus 1.25 font scale), with 0/5/37/50/95/100% fixture volumes. The private session cannot change actual playback. JSON mark bounds check crisp device-pixel edges and the common rail/percentage/speaker axis; screenshots still require visual review.
 - Content-fitted stats panel height and compact offline layout without unused space.
 - Search selection after same-count result reordering, delayed/empty results, keyboard navigation, and the Enter activation target.
+- The exact display-off button excludes the private headless output and passes the fixture connector as one argument to a stub CLI.
 - Telemetry accounting, deployment failure regressions, and setup shell syntax.
 
 The sandbox provides deterministic read-only `hyprctl` fixtures. It does not

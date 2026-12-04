@@ -363,6 +363,7 @@ Item { // Bar content region
                     Layout.alignment: Qt.AlignVCenter
                     UtilButtons {
                         id: utilityButtons
+                        connector: root.screen?.name ?? ""
                         visible: Config.options.bar.verbose && root.useShortenedForm === 0
                         Layout.alignment: Qt.AlignVCenter
                     }

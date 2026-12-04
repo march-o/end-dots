@@ -90,10 +90,45 @@ def inject_probe(tree, revision):
         interval: 1; running: true
         onTriggered: Quickshell.watchFiles = false
     }
+    property QtObject ciDisplayPowerState: QtObject {
+        property bool verbose
+        property var util: null
+    }
     property IpcHandler ciProbe: IpcHandler {
         target: "localCi"
         property var scenario: null
         property bool barSaved: false
+        function exactDisplayPower(connector: string): bool {
+            function find(item, name) {
+                if (item.objectName === name) return item;
+                for (const child of item.children ?? []) {
+                    const match = find(child, name);
+                    if (match) return match;
+                }
+                return null;
+            }
+            const window = GlobalFocusGrab.persistent[0];
+            const util = window ? find(window.contentItem, "barUtilityButtons") : null;
+            if (!util) return false;
+            if (!ciDisplayPowerState.util) {
+                ciDisplayPowerState.util = util;
+                ciDisplayPowerState.verbose = Config.options.bar.verbose;
+            }
+            Config.options.bar.verbose = true;
+            Config.options.bar.utilButtons.showDisplayPowerOff = true;
+            util.connector = connector;
+            const button = find(util, "displayPowerOff");
+            if (!button || !button.visible || !button.enabled) return false;
+            button.clicked();
+            return true;
+        }
+        function resetDisplayPower(): void {
+            Config.options.bar.utilButtons.showDisplayPowerOff = false;
+            Config.options.bar.verbose = ciDisplayPowerState.verbose;
+            const util = ciDisplayPowerState.util;
+            util.connector = Qt.binding(() => util.QsWindow.window?.screen?.name ?? "");
+            ciDisplayPowerState.util = null;
+        }
         function findBar(item): var {
             if (!item) return null;
             if (item.systemIsland !== undefined && item.clockIsland !== undefined) return item;
@@ -517,6 +552,22 @@ def inside(work):
         if json.loads(reply).get('revision') != 'candidate':
             raise CheckFailure('IPC still belongs to the old generation')
         production_health(current)
+        if 'objectName: "displayPowerOff"' in (work / 'candidate/modules/ii/bar/UtilButtons.qml').read_text():
+            args = ['qs', '-p', str(current), 'ipc', 'call', 'localCi', 'exactDisplayPower']
+            if command([*args, 'HEADLESS-1']).stdout.strip() != 'false':
+                raise CheckFailure('The exact output button admitted a headless output')
+            started = time.monotonic()
+            if command([*args, 'DP-2']).stdout.strip() != 'true':
+                raise CheckFailure('The exact output button did not expose a physical connector')
+            audit = work / 'display-power-args'
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and not audit.exists():
+                time.sleep(.025)
+            if not audit.exists() or audit.read_text().splitlines() != ['off', 'DP-2']:
+                raise CheckFailure('The exact output button did not invoke the scoped CLI')
+            elapsed_ms = (time.monotonic() - started) * 1000
+            command(['qs', '-p', str(current), 'ipc', 'call', 'localCi', 'resetDisplayPower'])
+            print(f'Exact display power UI: headless excluded, off DP-2 routed to the private fixture in {elapsed_ms:.1f} ms', flush=True)
         exercise_lighting(current, artifacts)
         command(['qs', '-p', str(current), 'ipc', 'call', 'lightingCi', 'position', 'true'])
         time.sleep(.5)
@@ -703,6 +754,8 @@ else: print("{}")
 '''
         (work / 'bin/hyprctl').write_text(shim)
         (work / 'bin/hyprctl').chmod(0o755)
+        (work / 'bin/display-power').write_text('#!/bin/sh\nprintf "%s\\n" "$@" > /work/display-power-args\n')
+        (work / 'bin/display-power').chmod(0o755)
         config = work / 'xdg/config/illogical-impulse'
         config.mkdir(parents=True)
         wallpaper = ''
@@ -716,6 +769,7 @@ else: print("{}")
         (config / 'config.json').write_text(json.dumps({'appearance': {'fonts': fonts}, 'panelFamily': 'ii', 'background': {'wallpaperPath': wallpaper}, 'bar': {'cornerStyle': 1}}))
         env = ['--clearenv', '--setenv', 'PATH', '/work/bin:/usr/bin', '--setenv', 'HOME', str(Path.home()), '--setenv', 'USER', os.environ.get('USER', 'martins'), '--setenv', 'LANG', 'C.UTF-8', '--setenv', 'XDG_CONFIG_HOME', '/work/xdg/config', '--setenv', 'XDG_STATE_HOME', '/work/xdg/state', '--setenv', 'XDG_DATA_HOME', '/work/xdg/data', '--setenv', 'XDG_CACHE_HOME', '/work/xdg/cache']
         argv = ['bwrap', '--unshare-all', '--die-with-parent', '--new-session', '--ro-bind', '/usr', '/usr', '--ro-bind', '/etc', '/etc', '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib', '/lib64', '--proc', '/proc', '--dev', '/dev', '--ro-bind', '/sys', '/sys', '--tmpfs', '/run', '--tmpfs', '/tmp', '--bind', str(work), '/work', '--ro-bind', str(ROOT), '/source', '--dir', str(Path.home())]
+        argv += ['--ro-bind', str(work / 'bin/display-power'), str(Path.home() / '.local/bin/display-power')]
         for device in sorted(Path('/dev/dri').glob('renderD*')):
             argv += ['--dev-bind', str(device), str(device)]
         fonts_dir = Path.home() / '.local/share/fonts'

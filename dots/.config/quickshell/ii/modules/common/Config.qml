@@ -257,6 +257,7 @@ Singleton {
                     property bool showKeyboardToggle: true
                     property bool showPerformanceProfileToggle: false
                     property bool showScreenRecord: false
+                    property bool showDisplayPowerOff: false
                 }
                 property JsonObject workspaces: JsonObject {
                     property bool monochromeIcons: true

@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Turn off an exact physical Wayland output or the current physical output set."""
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+NATIVE = Path(__file__).resolve().with_name("display-power-wayland")
+CONNECTOR = r"[A-Za-z][A-Za-z-]*-[0-9]+(?:-[0-9]+)*"
+STATUSES = {"off", "already_off", "unavailable", "unconfirmed"}
+TOOLS = [
+    {
+        "name": "display_power_off",
+        "description": "Set one exact physical connector's Wayland output-power mode to OFF.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"connector": {"type": "string", "pattern": f"^{CONNECTOR}$", "maxLength": 64}},
+            "required": ["connector"],
+            "additionalProperties": False,
+        },
+        "annotations": {"openWorldHint": False},
+    },
+    {
+        "name": "display_power_off_all_physical",
+        "description": "Set OFF on the active local physical outputs in the current Wayland session and return each observed result.",
+        "inputSchema": {"type": "object", "additionalProperties": False},
+        "annotations": {"openWorldHint": False},
+    },
+]
+
+
+def exact_connector(value):
+    return isinstance(value, str) and len(value) <= 64 and re.fullmatch(CONNECTOR, value) is not None
+
+
+def turn_off(connector=None):
+    if connector is not None and not exact_connector(connector):
+        raise ValueError("An exact physical connector name is required")
+    receipt = {
+        "scope": "all_physical" if connector is None else "exact",
+        "verification": "wayland_output_power_mode",
+        "outputs": [],
+    }
+    if connector is not None:
+        receipt["connector"] = connector
+
+    def incomplete(status):
+        outputs = [] if connector is None else [{"connector": connector, "status": status}]
+        return receipt | {"status": status, "outputs": outputs}
+
+    try:
+        native = subprocess.run(
+            [NATIVE, "all" if connector is None else connector],
+            capture_output=True, check=False, encoding="utf-8", timeout=2.5,
+        )
+    except FileNotFoundError:
+        return incomplete("unavailable")
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        return incomplete("unconfirmed")
+
+    outputs = {}
+    for line in native.stdout.splitlines():
+        name, _, status = line.partition("\t")
+        if not exact_connector(name) or status not in STATUSES or (connector is not None and name != connector):
+            return incomplete("unconfirmed")
+        outputs[name] = "unavailable" if name in outputs else status
+    if native.returncode != 0:
+        return incomplete("unavailable" if native.returncode in (1, 2) else "unconfirmed")
+    if not outputs:
+        return incomplete("unavailable")
+    receipt["outputs"] = [{"connector": name, "status": outputs[name]} for name in sorted(outputs)]
+    statuses = set(outputs.values())
+    confirmed = statuses & {"off", "already_off"}
+    if confirmed and statuses - confirmed:
+        status = "partial"
+    elif confirmed:
+        status = "off" if "off" in confirmed else "already_off"
+    elif "unconfirmed" in statuses:
+        status = "unconfirmed"
+    else:
+        status = "unavailable"
+    return receipt | {"status": status}
+
+
+def successful(receipt):
+    return receipt["status"] in {"off", "already_off"}
+
+
+def call_tool(params):
+    if not isinstance(params, dict):
+        raise ValueError("Invalid tool request")
+    name = params.get("name")
+    arguments = params.get("arguments", {})
+    if not isinstance(arguments, dict):
+        raise ValueError("Invalid tool arguments")
+    if name == TOOLS[0]["name"] and arguments.keys() == {"connector"} and exact_connector(arguments["connector"]):
+        receipt = turn_off(arguments["connector"])
+    elif name == TOOLS[1]["name"] and not arguments:
+        receipt = turn_off()
+    else:
+        raise ValueError("Unknown tool or invalid arguments")
+    return {
+        "content": [{"type": "text", "text": json.dumps(receipt)}],
+        "structuredContent": receipt,
+        "isError": not successful(receipt),
+    }
+
+
+def serve():
+    initialized = False
+    ready = False
+
+    def send(request_id, **reply):
+        print(json.dumps({"jsonrpc": "2.0", "id": request_id} | reply), flush=True)
+
+    for line in sys.stdin:
+        try:
+            request = json.loads(line)
+        except ValueError:
+            send(None, error={"code": -32700, "message": "Parse error"})
+            continue
+        if not isinstance(request, dict) or request.get("jsonrpc") != "2.0" or not isinstance(request.get("method"), str):
+            send(None, error={"code": -32600, "message": "Invalid request"})
+            continue
+        method = request["method"]
+        if "id" not in request:
+            if method == "notifications/initialized" and initialized:
+                ready = True
+            continue
+
+        request_id = request["id"]
+        if type(request_id) not in (int, str):
+            send(None, error={"code": -32600, "message": "Invalid request ID"})
+            continue
+        params = request.get("params", {})
+        try:
+            if method == "initialize":
+                if initialized or not isinstance(params, dict) or not isinstance(params.get("protocolVersion"), str):
+                    raise ValueError("Invalid initialization")
+                current = "2025-11-25"
+                supported = {current, "2025-06-18", "2025-03-26"}
+                version = params["protocolVersion"]
+                result = {
+                    "protocolVersion": version if version in supported else current,
+                    "serverInfo": {"name": "display-power", "version": "0.1.0"},
+                    "capabilities": {"tools": {}},
+                }
+                initialized = True
+            elif method == "ping":
+                result = {}
+            elif not ready:
+                send(request_id, error={"code": -32002, "message": "Server not initialized"})
+                continue
+            elif method == "tools/list":
+                result = {"tools": TOOLS}
+            elif method == "tools/call":
+                result = call_tool(params)
+            else:
+                send(request_id, error={"code": -32601, "message": "Method not found"})
+                continue
+            send(request_id, result=result)
+        except ValueError as error:
+            send(request_id, error={"code": -32602, "message": str(error)})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("off").add_argument("connector")
+    commands.add_parser("off-all-physical")
+    commands.add_parser("mcp")
+    args = parser.parse_args()
+    if args.command == "mcp":
+        serve()
+        return 0
+    if args.command == "off" and not exact_connector(args.connector):
+        parser.error("off requires an exact physical connector name, for example DP-2")
+    receipt = turn_off(args.connector if args.command == "off" else None)
+    print(json.dumps(receipt))
+    return 0 if successful(receipt) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
