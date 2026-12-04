@@ -7,7 +7,7 @@ focus_artifacts=$(mktemp -d)
 python sdata/dist-arch/hyprland-focus-fixture/run.py "$focus_artifacts"
 ```
 
-The runner requires the matching Arch Hyprland binary and headers, GCC, Wayland development tools and protocol descriptions, libxkbcommon, bubblewrap, D-Bus, and KWin with its virtual backend. The plugin checks upstream commit `efb50993780079460b0cbed1363e2166a2de1d9f`, the runtime commit, and the plugin ABI. The sandbox starts a private bus and virtual KWin, then nests Hyprland under it. The fixture shares no host display or input sockets. It provisions the virtual seat with a keymap and uses native xdg-toplevel windows and the ext-session-lock protocol. It sends no synthetic key or pointer events.
+The runner requires the matching Arch Hyprland binary and headers, Quickshell with the tracked shell and its submodule, GCC, Wayland development tools and protocol descriptions, libxkbcommon, bubblewrap, D-Bus, and KWin with its virtual backend. The plugin checks upstream commit `efb50993780079460b0cbed1363e2166a2de1d9f`, the runtime commit, and the plugin ABI. The sandbox starts a private bus and virtual KWin, then nests Hyprland under it. The fixture shares no host display or input sockets. It provisions the virtual seat with a keymap and uses native xdg-toplevel windows and the ext-session-lock protocol. It sends no synthetic key or pointer events.
 
 ## Request and receipt
 
@@ -21,7 +21,20 @@ The callback rejects missing and ambiguous matches, disabled or asleep outputs, 
 
 The controller bounds the wait for each receipt to one second. A timeout or `POSTCONDITION_FAILED` is an uncertain outcome. Avoid replay or a compensating focus action. This fixture establishes behavior for the pinned compositor with its fixture configuration and sole plugin. It does not validate interoperability with arbitrary focus hooks or XWayland.
 
-The desktop's passwordless Quickshell lock starts as shell state and uses an exclusive layer once mapped. The compositor can reject a mapped exclusive layer. The earlier shell-only transition has no compositor lock state for this plugin to check. Hosted activation with that lock UI requires an authoritative compositor transition synchronized with the lock request. [Quickshell lock source](../../../dots/.config/quickshell/ii/modules/common/panels/lock/LockScreen.qml)
+## Passwordless lock compatibility
+
+The fixture runs the tracked Quickshell lock screen and invokes the exact Arch desktop idle lock command in the private compositor. In the temporary shell copy a test switch holds only the passwordless layer's mapping. This makes the shell-pending interval observable. The probe uses an already-focused window during that interval, so it demonstrates the admission gap without a focus move. Normal unlock uses the existing Quickshell passwordless unlock handler. [Quickshell lock source](../../../dots/.config/quickshell/ii/modules/common/panels/lock/LockScreen.qml) · [Desktop idle hook](../config/hypridle-pc.conf)
+
+| Nested case | Observed outcome |
+| --- | --- |
+| Current passwordless lock pending in Quickshell | The compositor is unlocked and the focus guard can admit the already-focused target. |
+| Current passwordless exclusive layer mapped | The guard rejects focus. Normal unlock removes the layer. |
+| Current passwordless shell exits while the layer is mapped | The layer disappears and the compositor stays unlocked. |
+| Standard session lock requested, before any lock surface is created | The compositor reports locked and rejects a previously prepared focus request. |
+| Standard lock rendered and then unlocked normally | The guard rejects while locked and the compositor clears lock on explicit unlock. |
+| Standard lock owner dies without unlocking | The compositor stays locked and keeps rejecting focus. |
+
+Standard session lock supplies the authoritative pending state but changes the current policy on shell death. A hosted rollout requires a decision on whether to authorize a separate trusted pending handshake that preserves the current crash behavior. That handshake would need a compositor acknowledgement before Quickshell enters its pending state, plus a compositor-observed end of the same shell session or a matching unlock to clear it. Until that is designed and verified, the fixture stays uninstalled. [Native lock acceptance and unlock](https://github.com/hyprwm/Hyprland/blob/v0.56.2/src/protocols/SessionLock.cpp#L110-L203)
 
 ## Evidence and rollback
 

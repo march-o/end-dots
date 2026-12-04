@@ -123,11 +123,18 @@ static void locked(void *data, struct ext_session_lock_v1 *lock) {
 static void finished(void *data, struct ext_session_lock_v1 *lock) { exit(1); }
 static const struct ext_session_lock_v1_listener lock_listener = { .locked = locked, .finished = finished };
 
-static int run_lock(struct wl_display *display) {
+static int run_lock(struct wl_display *display, bool hold_mapping) {
     if (!lock_manager || !compositor || !shm || !output_count)
         return 1;
     struct ext_session_lock_v1 *lock = ext_session_lock_manager_v1_lock(lock_manager);
     ext_session_lock_v1_add_listener(lock, &lock_listener, NULL);
+    if (hold_mapping) {
+        if (wl_display_roundtrip(display) < 0)
+            return 1;
+        puts("lock-requested");
+        if (getchar() != 'c')
+            return 1;
+    }
     for (size_t i = 0; i < output_count; ++i) {
         struct wl_surface *surface = wl_compositor_create_surface(compositor);
         struct ext_session_lock_surface_v1 *lock_surface =
@@ -188,7 +195,7 @@ int main(int argc, char **argv) {
         return 1;
 
     if (strcmp(argv[1], "lock") == 0)
-        return run_lock(display);
+        return run_lock(display, argc == 3 && strcmp(argv[2], "hold") == 0);
     if (strcmp(argv[1], "keyboard") == 0)
         provision_keyboard(display);
     else if (argc >= 3 && strcmp(argv[1], "window") == 0)

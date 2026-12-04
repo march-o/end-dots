@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import selectors
+import shlex
 import shutil
 import struct
 import subprocess
@@ -175,6 +176,121 @@ def print_receipt(label, receipt):
 def check_status(label, receipt, status, flags=0):
     print_receipt(label, receipt)
     assert (receipt.status, receipt.flags) == (status, flags), (receipt, status, flags)
+
+
+def fixture_quickshell(runtime, env):
+    """Keep the tracked lock implementation and hold only its layer mapping."""
+    shell = runtime / "shell"
+    shutil.copytree("/stock-shell", shell, ignore=shutil.ignore_patterns(".git", "__pycache__", ".qmlls.ini"))
+    lock = shell / "modules/common/panels/lock/LockScreen.qml"
+    source = lock.read_text()
+    overlay = "visible: GlobalStates.screenLocked && Config.options.lock.security.passwordless"
+    handler = 'target: "lock"'
+    member = "property bool screenOffRequested: false"
+    assert all(source.count(marker) == 1 for marker in (overlay, handler, member))
+    lock.write_text(source.replace(overlay, overlay + " && !root.fixtureHoldOverlay").replace(
+        handler,
+        handler + "\n        function fixtureAllowOverlay(): void { root.fixtureHoldOverlay = false; }",
+    ).replace(member, member + "\n    property bool fixtureHoldOverlay: true"))
+    config = runtime / "illogical-impulse/config.json"
+    config.parent.mkdir()
+    config.write_text(json.dumps({
+        "panelFamily": "ii",
+        "lock": {"useHyprlock": False, "launchOnStartup": False,
+                 "security": {"passwordless": True, "unlockKeyring": False}},
+    }))
+    config_state = runtime / "state/quickshell/user/first_run.txt"
+    config_state.parent.mkdir(parents=True)
+    config_state.write_text("Focus fixture: already initialized")
+    nested_env = env | {"XDG_STATE_HOME": str(runtime / "state"), "QT_QPA_PLATFORM": "wayland",
+                        "QS_NO_RELOAD_POPUP": "1"}
+    return shell, nested_env
+
+
+def test_lock_compatibility(work, channel, env, runtime):
+    shell, shell_env = fixture_quickshell(runtime, env)
+    ipc = ["qs", "-p", shell, "ipc", "call", "lock"]
+    client = work / "focus-fixture-client"
+    idle_command = shlex.split(next(line.partition("=")[2] for line in Path("/stock-idle.conf").read_text().splitlines()
+                                    if line.startswith("$lock_cmd =")))
+    assert idle_command == ["hyprctl", "dispatch", 'hl.dsp.global("quickshell:lock")']
+
+    def layer_present():
+        layers = json.loads(command(["hyprctl", "-j", "layers"], env))
+        return any(layer["namespace"] == "quickshell:passwordlessLock"
+                   for monitor in layers.values() for level in monitor["levels"].values() for layer in level)
+
+    with process(["qs", "--no-color", "-p", shell], work / "quickshell-lock.log", shell_env) as qs:
+        wait_for(lambda: "quickshell:lock" in command(["hyprctl", "globalshortcuts"], env),
+                 "stock Quickshell lock shortcut", qs)
+        with process([client, "window", "guard.overlay.probe"], work / "overlay-probe.log", env, control=True) as target:
+            ready(target, "mapped")
+            baseline = wait_for(lambda: (entry if (entry := state(env))["app"] == "guard.overlay.probe" else None),
+                                "focus baseline after the private shell loads", target)
+            selector = {"app": baseline["app"], "monitor": baseline["monitor"], "workspace": baseline["workspace"]}
+
+            def focus(op, ticket=0):
+                return channel.request(op, ticket=ticket, **selector)
+
+            assert command(idle_command, env) == "ok"
+            wait_for(lambda: command([*ipc, "isActive"], shell_env) == "true", "stock idle lock state", qs)
+            assert not layer_present() and not lock_state(env)
+            # Use an already-focused window to demonstrate admission without a focus move.
+            uncovered = focus(1)
+            check_status("stock passwordless pending is invisible to compositor", uncovered, Status.READY)
+            check_status("known pending gap demonstrated without moving focus",
+                         focus(2, uncovered.ticket), Status.ALREADY_FOCUSED, VERIFY)
+            assert state(env) == baseline
+
+            command([*ipc, "fixtureAllowOverlay"], shell_env)
+            wait_for(layer_present, "stock passwordless layer registration", qs)
+            rejected = wait_for(lambda: (reply if (reply := focus(1)).status == Status.UNSUPPORTED else None),
+                                "exclusive stock passwordless overlay", qs)
+            assert not lock_state(env)
+            check_status("mapped stock exclusive lock overlay rejects focus", rejected, Status.UNSUPPORTED)
+            command([*ipc, "deactivate"], shell_env)
+            wait_for(lambda: not layer_present(), "normal stock unlock removes the overlay", qs)
+            assert not lock_state(env) and command([*ipc, "isActive"], shell_env) == "false"
+            print("Stock idle lock and ordinary passwordless unlock passed.", flush=True)
+
+            assert command(idle_command, env) == "ok"
+            wait_for(lambda: layer_present() and focus(1).status == Status.UNSUPPORTED,
+                     "mapped stock passwordless overlay for shell-exit comparison", qs)
+            qs.kill()
+            qs.wait(timeout=3)
+            wait_for(lambda: not layer_present(), "passwordless overlay vanishes on shell exit")
+            assert not lock_state(env)
+            print("Stock passwordless shell exit leaves the compositor unlocked.", flush=True)
+
+    with process([client, "window", "guard.native.probe"], work / "native-probe.log", env, control=True) as target:
+        ready(target, "mapped")
+        baseline = wait_for(lambda: (entry if (entry := state(env))["app"] == "guard.native.probe" else None),
+                            "focus baseline after the private shell exits", target)
+        selector = {"app": baseline["app"], "monitor": baseline["monitor"], "workspace": baseline["workspace"]}
+        queued = channel.request(1, **selector)
+        check_status("prepare before native lock request", queued, Status.READY)
+        with process([client, "lock", "hold"], work / "native-pending.log", env, control=True) as locker:
+            ready(locker, "lock-requested")
+            assert lock_state(env)
+            check_status("native pending before any lock surface rejects focus",
+                         channel.request(2, ticket=queued.ticket, **selector), Status.LOCKED)
+            locker.stdin.write(b"c")
+            locker.stdin.flush()
+            ready(locker, "locked")
+            check_status("native secure lock also rejects focus", channel.request(1, **selector), Status.LOCKED)
+            locker.stdin.write(b"u")
+            locker.stdin.flush()
+            ready(locker, "unlocked")
+            assert not lock_state(env)
+            print("Native lock pending, secure lock, and ordinary unlock passed.", flush=True)
+
+    with process([client, "lock"], work / "native-crash.log", env, control=True) as locker:
+        ready(locker, "locked")
+        locker.kill()
+        locker.wait(timeout=3)
+        assert lock_state(env)
+        check_status("native lock owner death still rejects focus", channel.request(1, **selector), Status.LOCKED)
+        print("Native lock persists on owner death. Private compositor teardown is the rollback.", flush=True)
 
 
 def test(work, stack, channel, env):
@@ -348,6 +464,7 @@ hl.plugin.load("/work/guarded-focus-fixture.so")
         assert json.loads(command(["hyprctl", "-j", "version"], env))["commit"] == VERSION
         print("Nested Hyprland " + VERSION, flush=True)
         test(work, stack, channel, env)
+        test_lock_compatibility(work, channel, env, runtime)
 
 
 def main():
@@ -357,8 +474,9 @@ def main():
     if len(sys.argv) != 2 or not (output := Path(sys.argv[1]).absolute()).is_dir() or any(output.iterdir()):
         print(f"Usage: {sys.argv[0]} EMPTY_EVIDENCE_DIRECTORY", file=sys.stderr)
         return 2
+    repo = SOURCE.parents[2]
     for tool in ("bwrap", "dbus-run-session", "kwin_wayland", "Hyprland", "hyprctl",
-                 "g++", "cc", "pkg-config", "wayland-scanner"):
+                 "g++", "cc", "pkg-config", "wayland-scanner", "qs"):
         if not shutil.which(tool):
             raise RuntimeError(f"Missing fixture dependency: {tool}")
     args = [
@@ -368,6 +486,8 @@ def main():
         "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64", "--proc", "/proc",
         "--dev", "/dev", "--ro-bind", "/sys", "/sys", "--tmpfs", "/run", "--tmpfs", "/tmp",
         "--ro-bind", str(SOURCE), "/source", "--bind", str(output), "/work",
+        "--ro-bind", str(repo / "dots/.config/quickshell/ii"), "/stock-shell",
+        "--ro-bind", str(repo / "sdata/dist-arch/config/hypridle-pc.conf"), "/stock-idle.conf",
     ]
     for render in sorted(Path("/dev/dri").glob("renderD*")):
         args += ["--dev-bind", str(render), str(render)]
