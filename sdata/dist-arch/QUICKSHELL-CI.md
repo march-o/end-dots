@@ -49,6 +49,12 @@ Checks cover:
 - Search selection after same-count result reordering, delayed/empty results, keyboard navigation, and the Enter activation target.
 - Telemetry accounting, deployment failure regressions, and setup shell syntax.
 
+Run `quickshell-ci --observe-stock-dpms` to additionally check the stock
+lock-and-off bar button and Arch hypridle's DPMS commands through read-only
+Wayland subscriptions. This option starts Hyprland v0.56.2 under virtual KWin
+inside the sandbox and preserves the exact compositor receipts as
+`stock-dpms-receipts.json`. [Observer fixture](display-power-observer/README.md)
+
 The sandbox provides deterministic read-only `hyprctl` fixtures. It does not
 validate Hyprland-specific fullscreen behavior, compositor blur, real remote
 reachability, authentication, or every shell interaction. Its missing desktop

@@ -122,6 +122,25 @@ def inject_probe(tree, revision):
             Config.options.lock.useHyprlock = false;
             Config.options.lock.security.passwordless = true;
         }
+        function clickStockScreenOff(): bool {
+            function findButton(item) {
+                if (item.objectName === "ciStockScreenOff") return item;
+                for (const child of item.children ?? []) {
+                    const button = findButton(child);
+                    if (button) return button;
+                }
+                return null;
+            }
+            Config.options.bar.verbose = true;
+            for (const window of GlobalFocusGrab.persistent) {
+                const button = findButton(window.contentItem);
+                if (button && button.visible && button.enabled) {
+                    button.clicked();
+                    return true;
+                }
+            }
+            return false;
+        }
         function mediaContext(level: real, expanded: bool): string {
             let media = null;
             function walk(item) {
@@ -261,6 +280,13 @@ def inject_probe(tree, revision):
     if index < 0:
         raise CheckFailure('shell.qml has no root closing brace')
     path.write_text(text[:index] + hook + text[index:])
+    if os.environ.get('QCI_OBSERVE_STOCK_DPMS'):
+        bar = tree / 'modules/ii/bar/UtilButtons.qml'
+        text = bar.read_text()
+        marker = 'id: lockScreenButton'
+        if text.count(marker) != 1:
+            raise CheckFailure('Could not identify the stock Quickshell lock button')
+        bar.write_text(text.replace(marker, marker + '\n                objectName: "ciStockScreenOff"'))
     shutil.copyfile('/source/sdata/dist-arch/tests/quickshell/StatsSmoke.qml', tree / 'CiStatsSmoke.qml')
     shutil.copyfile('/source/sdata/dist-arch/tests/quickshell/SearchSmoke.qml', tree / 'CiSearchSmoke.qml')
     shutil.copyfile('/source/sdata/dist-arch/tests/quickshell/WorkspaceSmoke.qml', tree / 'CiWorkspaceSmoke.qml')
@@ -598,6 +624,10 @@ def inside(work):
             active = command(ipc + ['lock', 'isActive']).stdout.strip()
             if lock_state.read_text() != expected or active != str(expected == 'locked').lower():
                 raise CheckFailure(f'Lock state did not match the recovery marker after {action}')
+        if os.environ.get('QCI_OBSERVE_STOCK_DPMS'):
+            subprocess.run([sys.executable, '/source/sdata/dist-arch/display-power-observer/test_nested.py',
+                            str(current), str(work / 'power-observer-route.json'), str(artifacts)],
+                           check=True, timeout=35)
         (artifacts / 'checks.json').write_text(json.dumps({'passed': True, 'baselineDiagnostics': baseline, 'baselineReloadDiagnostics': baseline_reload, 'checks': ['full-shell-baseline', 'baseline-notification-reload', 'full-shell-hot-reload', 'full-shell-cold-start', 'fresh-generation-IPC', 'production-health-IPC', 'Wayland-render', 'lighting-hover-selection-reopen', 'lighting-bottom-and-font-scale', 'equal-left-island-gaps', 'freecad-workspace-artwork', 'stats-hover-reopen', 'search-query-selection', 'search-delayed-results', 'search-enter-target', 'same-surface-stats-morph', 'fixed-exclusive-zone', 'input-mask-travel', 'animation-reversal', 'bottom-bar-morph', 'Ash-offline-and-data', 'passive-focus', 'remote-sampler-stop', 'font-scale-1.25', 'native-bar-geometry-and-pixels', 'in-process-rollback']}, indent=2))
         print('Full shell: baseline, hot reload, cold start and Wayland render passed', flush=True)
     except BaseException:
@@ -621,6 +651,8 @@ def check(args):
     producer_hash = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     scenario_hash = fingerprint(ROOT / 'sdata/dist-arch/tests/quickshell')
     regression_hash = fingerprint(ROOT / 'sdata/dist-arch/tests')
+    power_fixture = ROOT / 'sdata/dist-arch/display-power-observer'
+    power_fixture_hash = fingerprint(power_fixture) if args.observe_stock_dpms else None
     apply_hash = hashlib.sha256(Path(__file__).with_name('quickshell-apply').read_bytes()).hexdigest()
     source = Path(args.source).resolve() if args.source else ROOT / SHELL
     state_path = Path.home() / '.local/state/quickshell-deploy/last-good.json'
@@ -631,6 +663,10 @@ def check(args):
     for binary in ['bwrap', 'sway', 'dbus-run-session', 'qs', 'grim', 'git', 'cc', 'wayland-scanner', 'gdbus']:
         if not shutil.which(binary):
             raise CheckFailure(f'Missing dependency: {binary}')
+    if args.observe_stock_dpms:
+        for binary in ['kwin_wayland', 'Hyprland', 'hyprctl', 'pkg-config']:
+            if not shutil.which(binary):
+                raise CheckFailure(f'Missing nested DPMS fixture dependency: {binary}')
     command(['qs', '--private-check-compat'])
     tests = subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-s', str(ROOT / 'sdata/dist-arch/tests'), '-p', 'test_quickshell*.py'], capture_output=True, text=True, timeout=30)
     if tests.returncode:
@@ -689,10 +725,14 @@ def check(args):
             shutil.copyfile(colors, state / 'generated/colors.json')
         # Supply compositor read data, never a connection to the user's Hyprland.
         shim = '''#!/usr/bin/python3
-import json,sys
+import json,os,subprocess,sys
+from pathlib import Path
 monitor={"id":0,"name":"HEADLESS-1","width":1600,"height":1000,"x":0,"y":0,"scale":1,"focused":True,"dpmsStatus":True,"reserved":[0,50,0,0],"activeWorkspace":{"id":1,"name":"1"},"specialWorkspace":{"id":0,"name":""}}
 args=sys.argv[1:]
-if "monitors" in args: print(json.dumps([monitor]))
+route = Path("/work/power-observer-route.json")
+if os.environ.get("QCI_OBSERVE_STOCK_DPMS") and route.is_file() and args and args[0] == "dispatch":
+    sys.exit(subprocess.run([sys.executable, "/source/sdata/dist-arch/display-power-observer/test_nested.py", "--route-cli", str(route), *args]).returncode)
+elif "monitors" in args: print(json.dumps([monitor]))
 elif "workspaces" in args: print(json.dumps([{"id":1,"name":"1","monitor":"HEADLESS-1","monitorID":0,"windows":0}]))
 elif "clients" in args: print("[]")
 elif "activewindow" in args: print("{}")
@@ -715,6 +755,8 @@ else: print("{}")
         fonts = {'main': 'Google Sans Flex', 'numbers': 'Google Sans Flex', 'title': 'Google Sans Flex', 'monospace': 'JetBrains Mono NF'}
         (config / 'config.json').write_text(json.dumps({'appearance': {'fonts': fonts}, 'panelFamily': 'ii', 'background': {'wallpaperPath': wallpaper}, 'bar': {'cornerStyle': 1}}))
         env = ['--clearenv', '--setenv', 'PATH', '/work/bin:/usr/bin', '--setenv', 'HOME', str(Path.home()), '--setenv', 'USER', os.environ.get('USER', 'martins'), '--setenv', 'LANG', 'C.UTF-8', '--setenv', 'XDG_CONFIG_HOME', '/work/xdg/config', '--setenv', 'XDG_STATE_HOME', '/work/xdg/state', '--setenv', 'XDG_DATA_HOME', '/work/xdg/data', '--setenv', 'XDG_CACHE_HOME', '/work/xdg/cache']
+        if args.observe_stock_dpms:
+            env += ['--setenv', 'QCI_OBSERVE_STOCK_DPMS', '1']
         argv = ['bwrap', '--unshare-all', '--die-with-parent', '--new-session', '--ro-bind', '/usr', '/usr', '--ro-bind', '/etc', '/etc', '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib', '/lib64', '--proc', '/proc', '--dev', '/dev', '--ro-bind', '/sys', '/sys', '--tmpfs', '/run', '--tmpfs', '/tmp', '--bind', str(work), '/work', '--ro-bind', str(ROOT), '/source', '--dir', str(Path.home())]
         for device in sorted(Path('/dev/dri').glob('renderD*')):
             argv += ['--dev-bind', str(device), str(device)]
@@ -738,6 +780,11 @@ else: print("{}")
                 raise CheckFailure('Live customization changed during preflight: ' + name)
         report = json.loads((artifacts / 'checks.json').read_text())
         report['checks'] += ['guard-regressions', 'telemetry-accounting', 'setup-shell-syntax']
+        if args.observe_stock_dpms:
+            if fingerprint(power_fixture) != power_fixture_hash:
+                raise CheckFailure('The stock DPMS fixture changed during validation')
+            report['checks'] += ['nested-stock-dpms-cli-and-quickshell-readback']
+            report['stockDpmsFixtureHash'] = power_fixture_hash
         report.update(schema=1, checkedAt=time.time(), producerHash=producer_hash, applyHash=apply_hash, regressionHash=regression_hash, scenarioHash=scenario_hash, sourcePath=str(source), sourceHash=raw_hash, runtimeTreeHash=tested_hash, invariantHashes=invariants, base=base, version=command(['qs', '--version']).stdout.strip())
         (artifacts / 'result.json').write_text(json.dumps(report, indent=2))
         print(result.stdout.strip())
@@ -751,6 +798,7 @@ def main():
     parser.add_argument('--source', help='Candidate Quickshell directory (defaults to the tracked tree)')
     parser.add_argument('--base', help='Known-good Git baseline (defaults to the recorded live release)')
     parser.add_argument('--output')
+    parser.add_argument('--observe-stock-dpms', action='store_true', help='Exercise stock DPMS on an additional nested Hyprland fixture')
     parser.add_argument('--inside', help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
