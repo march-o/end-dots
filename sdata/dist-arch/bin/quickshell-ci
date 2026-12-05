@@ -122,6 +122,7 @@ def inject_probe(tree, revision):
             Config.options.lock.useHyprlock = false;
             Config.options.lock.security.passwordless = true;
         }
+        function allowDisplayPowerOff(value: bool): void { Config.options.lock.allowDisplayPowerOff = value; }
         function mediaContext(level: real, expanded: bool): string {
             let media = null;
             function walk(item) {
@@ -598,6 +599,25 @@ def inside(work):
             active = command(ipc + ['lock', 'isActive']).stdout.strip()
             if lock_state.read_text() != expected or active != str(expected == 'locked').lower():
                 raise CheckFailure(f'Lock state did not match the recovery marker after {action}')
+        dpms_log = work / 'dpms-dispatches.log'
+        for allowed in (False, True):
+            if allowed:
+                command(ipc + ['localCi', 'allowDisplayPowerOff', 'true'])
+            command(ipc + ['lock', 'activateAndTurnOffScreen'])
+            if lock_state.read_text() != 'locked' or command(ipc + ['lock', 'isActive']).stdout.strip() != 'true':
+                raise CheckFailure('The display power policy changed ordinary locking')
+            time.sleep(.6)
+            actual = dpms_log.read_text().splitlines() if dpms_log.exists() else []
+            expected = [['dispatch', 'hl.dsp.dpms({ action = "disable" })']] if allowed else []
+            if [json.loads(line) for line in actual] != expected:
+                raise CheckFailure(f'Unexpected display power dispatches with permission set to {allowed}')
+            command(ipc + ['lock', 'deactivate'])
+            if lock_state.read_text() != 'unlocked' or command(ipc + ['lock', 'isActive']).stdout.strip() != 'false':
+                raise CheckFailure('The display power policy changed ordinary unlocking')
+        (artifacts / 'display-power-policy.txt').write_text(
+            'Withheld profile locked and unlocked with zero DPMS dispatches.\n'
+            'Allowed profile locked and unlocked with one stock DPMS dispatch captured by the isolated shim.\n'
+        )
         (artifacts / 'checks.json').write_text(json.dumps({'passed': True, 'baselineDiagnostics': baseline, 'baselineReloadDiagnostics': baseline_reload, 'checks': ['full-shell-baseline', 'baseline-notification-reload', 'full-shell-hot-reload', 'full-shell-cold-start', 'fresh-generation-IPC', 'production-health-IPC', 'Wayland-render', 'lighting-hover-selection-reopen', 'lighting-bottom-and-font-scale', 'equal-left-island-gaps', 'freecad-workspace-artwork', 'stats-hover-reopen', 'search-query-selection', 'search-delayed-results', 'search-enter-target', 'same-surface-stats-morph', 'fixed-exclusive-zone', 'input-mask-travel', 'animation-reversal', 'bottom-bar-morph', 'Ash-offline-and-data', 'passive-focus', 'remote-sampler-stop', 'font-scale-1.25', 'native-bar-geometry-and-pixels', 'in-process-rollback']}, indent=2))
         print('Full shell: baseline, hot reload, cold start and Wayland render passed', flush=True)
     except BaseException:
@@ -692,7 +712,11 @@ def check(args):
 import json,sys
 monitor={"id":0,"name":"HEADLESS-1","width":1600,"height":1000,"x":0,"y":0,"scale":1,"focused":True,"dpmsStatus":True,"reserved":[0,50,0,0],"activeWorkspace":{"id":1,"name":"1"},"specialWorkspace":{"id":0,"name":""}}
 args=sys.argv[1:]
-if "monitors" in args: print(json.dumps([monitor]))
+if args and args[0] in ("dispatch", "eval") and any("hl.dsp.dpms" in arg for arg in args):
+    with open("/work/dpms-dispatches.log", "a") as log:
+        print(json.dumps(args), file=log)
+    print("ok")
+elif "monitors" in args: print(json.dumps([monitor]))
 elif "workspaces" in args: print(json.dumps([{"id":1,"name":"1","monitor":"HEADLESS-1","monitorID":0,"windows":0}]))
 elif "clients" in args: print("[]")
 elif "activewindow" in args: print("{}")
@@ -713,7 +737,10 @@ else: print("{}")
                 shutil.copyfile(selected, work / ('wallpaper' + selected.suffix))
                 wallpaper = '/work/wallpaper' + selected.suffix
         fonts = {'main': 'Google Sans Flex', 'numbers': 'Google Sans Flex', 'title': 'Google Sans Flex', 'monospace': 'JetBrains Mono NF'}
-        (config / 'config.json').write_text(json.dumps({'appearance': {'fonts': fonts}, 'panelFamily': 'ii', 'background': {'wallpaperPath': wallpaper}, 'bar': {'cornerStyle': 1}}))
+        (config / 'config.json').write_text(json.dumps({
+            'appearance': {'fonts': fonts}, 'panelFamily': 'ii', 'background': {'wallpaperPath': wallpaper},
+            'bar': {'cornerStyle': 1}, 'lock': {'allowDisplayPowerOff': False},
+        }))
         env = ['--clearenv', '--setenv', 'PATH', '/work/bin:/usr/bin', '--setenv', 'HOME', str(Path.home()), '--setenv', 'USER', os.environ.get('USER', 'martins'), '--setenv', 'LANG', 'C.UTF-8', '--setenv', 'XDG_CONFIG_HOME', '/work/xdg/config', '--setenv', 'XDG_STATE_HOME', '/work/xdg/state', '--setenv', 'XDG_DATA_HOME', '/work/xdg/data', '--setenv', 'XDG_CACHE_HOME', '/work/xdg/cache']
         argv = ['bwrap', '--unshare-all', '--die-with-parent', '--new-session', '--ro-bind', '/usr', '/usr', '--ro-bind', '/etc', '/etc', '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib', '/lib64', '--proc', '/proc', '--dev', '/dev', '--ro-bind', '/sys', '/sys', '--tmpfs', '/run', '--tmpfs', '/tmp', '--bind', str(work), '/work', '--ro-bind', str(ROOT), '/source', '--dir', str(Path.home())]
         for device in sorted(Path('/dev/dri').glob('renderD*')):

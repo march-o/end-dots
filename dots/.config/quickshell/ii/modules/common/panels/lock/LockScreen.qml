@@ -15,6 +15,7 @@ Scope {
     required property Component lockSurface
     property alias context: lockContext
     property bool screenOffRequested: false
+    readonly property bool displayPowerOffAllowed: Config.options.lock.allowDisplayPowerOff
     readonly property string runtimeDir: Quickshell.env("XDG_RUNTIME_DIR")
     readonly property string compositor: Quickshell.env("HYPRLAND_INSTANCE_SIGNATURE")
     property bool recoveryEnabled: false
@@ -62,6 +63,7 @@ Scope {
 
     function turnOffScreen() {
         root.screenOffRequested = false;
+        if (!root.displayPowerOffAllowed) return;
         const keepAwake = Config.options.lock.keepAwakeMonitor;
         if (!keepAwake) {
             Quickshell.execDetached(["hyprctl", "dispatch", 'hl.dsp.dpms({ action = "disable" })']);
@@ -77,7 +79,7 @@ Scope {
     }
 
     function requestScreenOff() {
-        if (!GlobalStates.screenLocked) return;
+        if (!root.displayPowerOffAllowed || !GlobalStates.screenLocked) return;
         root.screenOffRequested = true;
         root.turnOffScreenWhenReady();
     }
@@ -103,6 +105,13 @@ Scope {
         onTriggered: {
             if (!root.screenOffRequested || !GlobalStates.screenLocked || !Config.options.lock.security.passwordless) return;
             root.turnOffScreen();
+        }
+    }
+
+    onDisplayPowerOffAllowedChanged: {
+        if (!root.displayPowerOffAllowed) {
+            root.screenOffRequested = false;
+            screenOffTimer.stop();
         }
     }
 
