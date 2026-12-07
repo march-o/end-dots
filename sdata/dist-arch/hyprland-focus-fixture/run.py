@@ -19,6 +19,7 @@ import time
 
 import owner_bootstrap
 import sddm_profile
+import freecad_focus
 
 SOURCE = Path(__file__).resolve().parent
 VERSION = "efb50993780079460b0cbed1363e2166a2de1d9f"
@@ -78,6 +79,10 @@ def build(work):
     command(["g++", "-std=c++23", "-O2", "-shared", "-fPIC", "-Wall", "-Wextra",
              "-I", module, *qt_flags, SOURCE / "lock-publisher.cpp", *qt_libs,
              "-o", module / "libfocuspendingfixture.so"], timeout=45)
+    build_client(work)
+
+
+def build_client(work):
     protocols = Path("/usr/share/wayland-protocols")
     archives = [
         ("xdg-shell", protocols / "stable/xdg-shell/xdg-shell.xml"),
@@ -670,10 +675,14 @@ def owner_shells(env):
     return [int(entry["pid"]) for entry in json.loads(instances)]
 
 
-def inside(channel_loss=False, owner_rollout=False, stock_fallback=False, sddm_login=False, lease_death=False):
+def inside(channel_loss=False, owner_rollout=False, stock_fallback=False, sddm_login=False, lease_death=False,
+           stock_focus=False):
     work = Path("/work")
     assert work.is_mount() and not Path("/run/user").exists()
-    build(work)
+    if stock_focus:
+        build_client(work)
+    else:
+        build(work)
     # The pinned compositor's IPC path also carries its long instance signature.
     with tempfile.TemporaryDirectory(prefix="gf-") as base, ExitStack() as stack:
         runtime = Path(base)
@@ -683,6 +692,18 @@ def inside(channel_loss=False, owner_rollout=False, stock_fallback=False, sddm_l
             work / "kwin.log", env,
         ))
         wait_for(lambda: (runtime / "wayland-1").is_socket(), "virtual KWin socket", kwin)
+        if stock_focus:
+            config = runtime / "hyprland.lua"
+            config.write_text('hl.config({ misc = { disable_hyprland_logo = true, '
+                              'disable_splash_rendering = true }, xwayland = { enabled = false } })\n')
+            compositor = stack.enter_context(process(
+                ["Hyprland", "--config", config], work / "hyprland.log", env | {"WAYLAND_DISPLAY": "wayland-1"}))
+            wait_for(lambda: (runtime / "wayland-2").is_socket(), "nested Hyprland socket", compositor)
+            instance = wait_for(lambda: signature(runtime), "nested Hyprland CLI socket", compositor)
+            env |= {"WAYLAND_DISPLAY": "wayland-2", "HYPRLAND_INSTANCE_SIGNATURE": instance}
+            assert json.loads(command(["hyprctl", "-j", "version"], env))["commit"] == VERSION
+            freecad_focus.exercise(work, runtime / "hypr" / instance, env, stack, command, process, ready, wait_for)
+            return
         channel = Channel()
         stack.callback(channel.close)
         server_socket, publisher_socket = socket.socketpair(
@@ -864,7 +885,9 @@ def main():
         run_publisher(int(sys.argv[2]), sys.argv[3])
         return 2
     flags = set(sys.argv[2:])
-    known = {"--channel-loss", "--owner-rollout", "--stock-fallback", "--sddm-profile", "--lease-death"}
+    known = {"--channel-loss", "--owner-rollout", "--stock-fallback", "--sddm-profile", "--lease-death",
+             "--freecad-focus"}
+    stock_focus = "--freecad-focus" in flags
     channel_loss, owner_rollout, stock_fallback = (flag in flags for flag in
                                                    ("--channel-loss", "--owner-rollout", "--stock-fallback"))
     sddm_login = "--sddm-profile" in flags
@@ -872,13 +895,13 @@ def main():
     valid_flags = (len(flags) == len(sys.argv[2:]) and flags <= known and
                    (not stock_fallback or owner_rollout and not channel_loss) and
                    (not lease_death or sddm_login and not stock_fallback and not channel_loss) and
-                   (not sddm_login or owner_rollout))
+                   (not sddm_login or owner_rollout) and (not stock_focus or len(flags) == 1))
     if valid_flags and len(sys.argv) >= 2 and sys.argv[1] == "--inside":
-        inside(channel_loss, owner_rollout, stock_fallback, sddm_login, lease_death)
+        inside(channel_loss, owner_rollout, stock_fallback, sddm_login, lease_death, stock_focus)
         return 0
     if not valid_flags or len(sys.argv) < 2 or not (output := Path(sys.argv[1]).absolute()).is_dir() or any(output.iterdir()):
         print(f"Usage: {sys.argv[0]} EMPTY_EVIDENCE_DIRECTORY [--owner-rollout [--sddm-profile]] "
-              "[--channel-loss | --stock-fallback | --lease-death]", file=sys.stderr)
+              "[--channel-loss | --stock-fallback | --lease-death | --freecad-focus]", file=sys.stderr)
         return 2
     repo = SOURCE.parents[2]
     for tool in ("bwrap", "dbus-run-session", "kwin_wayland", "Hyprland", "hyprctl",
