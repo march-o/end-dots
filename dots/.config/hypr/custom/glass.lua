@@ -1,7 +1,16 @@
--- Optional app HyprGlass v0.9.1, built against Hyprland 0.56.2.
+-- Optional app HyprGlass. Use the build for the current Hyprland release.
 -- The bar paints wallpaper-only glass itself, independent of this plugin.
-local plugin = HOME .. "/.local/share/hyprglass/hyprglass.so"
-if not hl.version():find("0.56.2", 1, true) then return end
+local plugin_dir = HOME .. "/.local/share/hyprglass/"
+local version = hl.version()
+local legacy = version:find("0.56.2", 1, true) ~= nil
+local plugin
+if version:find("0.57.2", 1, true) then
+    plugin = plugin_dir .. "hyprglass-0.57.2.so"
+elseif legacy then
+    plugin = plugin_dir .. "hyprglass.so"
+else
+    return
+end
 -- Declare it on every parse, even when loaded: Hyprland unloads config plugins
 -- omitted from the next parse, which would otherwise cause a reload loop.
 if is_file_exists(plugin) then hl.plugin.load(plugin) end
@@ -34,7 +43,7 @@ hg.config({
         -- The tall hover surface refracts application edges into compact pills.
         -- Keep compositor layer glass off; Quickshell owns the wallpaper crop.
         enabled = false,
-        namespaces = "quickshell:bar",
+        namespaces = legacy and "quickshell:bar" or nil,
         mask_mode = "alpha",
         manage_blur = true,
         live_resample = true,

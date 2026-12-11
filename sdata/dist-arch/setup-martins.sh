@@ -52,6 +52,11 @@ install_user_config() {
   install -Dm644 "$repo_root/dots/.config/hypr/custom/workspace-alignment.lua" "$HOME/.config/hypr/custom/workspace-alignment.lua"
   install -Dm644 "$repo_root/dots/.config/hypr/custom/rules.lua" "$HOME/.config/hypr/custom/rules.lua"
   install -Dm644 "$repo_root/dots/.config/hypr/custom/glass.lua" "$HOME/.config/hypr/custom/glass.lua"
+  if [[ -f "$HOME/.config/hypr/hyprland/general.lua" ]]; then
+    # Hyprland 0.57 rejects shadow render powers above 4.
+    sed -i -E 's/^([[:space:]]*render_power)[[:space:]]*=[[:space:]]*10,[[:space:]]*$/\1 = 4,/' \
+      "$HOME/.config/hypr/hyprland/general.lua"
+  fi
   install -Dm644 "$repo_root/dots/.config/hypr/hyprland/variables.lua" "$HOME/.config/hypr/hyprland/variables.lua"
   install -Dm644 "$repo_root/dots/.config/hypr/hyprland/env.lua" "$HOME/.config/hypr/hyprland/env.lua"
   install -Dm644 "$repo_root/dots/.config/hypr/hyprland/execs.lua" "$HOME/.config/hypr/hyprland/execs.lua"
