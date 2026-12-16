@@ -260,54 +260,6 @@ MouseArea {
         }
     }
 
-    Toolbar {
-        id: nowPlaying
-        objectName: "lockSpotifyNowPlaying"
-        readonly property var player: MprisController.playingSpotify
-
-        anchors {
-            horizontalCenter: parent.horizontalCenter
-            bottom: mainIsland.top
-            bottomMargin: 14
-        }
-        visible: player !== null
-        width: Math.min(implicitWidth, Math.max(0, root.width - 32))
-        scale: root.toolbarScale
-        opacity: root.toolbarOpacity
-
-        MaterialSymbol {
-            Layout.leftMargin: 8
-            iconSize: 24
-            text: "music_note"
-            color: Appearance.colors.colOnSurface
-        }
-
-        ColumnLayout {
-            Layout.fillWidth: true
-            Layout.minimumWidth: 0
-            Layout.rightMargin: 8
-            spacing: 2
-
-            StyledText {
-                Layout.fillWidth: true
-                elide: Text.ElideRight
-                textFormat: Text.PlainText
-                text: nowPlaying.player?.trackTitle ?? ""
-                color: Appearance.colors.colOnSurface
-                font.weight: Font.DemiBold
-            }
-
-            StyledText {
-                Layout.fillWidth: true
-                elide: Text.ElideRight
-                textFormat: Text.PlainText
-                text: ["Spotify", nowPlaying.player?.trackArtist].filter(Boolean).join(" · ")
-                color: Appearance.colors.colOnSurfaceVariant
-                font.pixelSize: Appearance.font.pixelSize.small
-            }
-        }
-    }
-
     // Left toolbar
     Toolbar {
         id: leftIsland

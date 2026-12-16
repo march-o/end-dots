@@ -258,6 +258,27 @@ def inject_probe(tree, revision):
         }
     }
 """
+    if revision == 'candidate':
+        service = tree / 'services/MprisController.qml'
+        service.write_text(service.read_text().replace(
+            'readonly property MprisPlayer playingSpotify: Mpris.players',
+            'property var ciSpotify: null\n    readonly property var playingSpotify: ciSpotify ?? Mpris.players',
+        ))
+        hook += """
+    property IpcHandler ciLockMedia: IpcHandler {
+        target: "lockMediaCi"
+        function fixture(playing: bool): void {
+            Config.options.background.widgets.clock.enable = true;
+            Config.options.background.widgets.clock.styleLocked = "digital";
+            Config.options.lock.centerClock = true;
+            MprisController.ciSpotify = playing ? {
+                trackTitle: "Everything in Its Right Place",
+                trackArtist: "Radiohead",
+                trackArtUrl: "file:///work/lock-artwork.png"
+            } : null;
+        }
+    }
+"""
     index = text.rfind('}')
     if index < 0:
         raise CheckFailure('shell.qml has no root closing brace')
@@ -599,6 +620,34 @@ def inside(work):
             active = command(ipc + ['lock', 'isActive']).stdout.strip()
             if lock_state.read_text() != expected or active != str(expected == 'locked').lower():
                 raise CheckFailure(f'Lock state did not match the recovery marker after {action}')
+        from PIL import Image, ImageChops
+        for filename, playing, locked in (
+            ('lock-spotify.png', True, True),
+            ('lock-spotify-idle.png', False, True),
+            ('unlocked-spotify.png', True, False),
+        ):
+            command(ipc + ['lockMediaCi', 'fixture', str(playing).lower()])
+            command(ipc + ['lock', 'activate' if locked else 'deactivate'])
+            time.sleep(.65)
+            capture = artifacts / filename
+            command(['grim', '-l', '0', str(capture)])
+            with Image.open(capture) as frame:
+                rgb = frame.convert('RGB')
+                diff = ImageChops.difference(rgb, Image.new('RGB', rgb.size, '#17e8af'))
+                red, green, blue = diff.split()
+                mask = ImageChops.lighter(ImageChops.lighter(red, green), blue).point(
+                    lambda difference: 255 if difference <= 2 else 0
+                )
+                bounds = mask.getbbox()
+                if playing and locked:
+                    # The centered clock/card group shifts as the clock digits change.
+                    # A card before the clock would start in the left third.
+                    if (not bounds or bounds[0] <= rgb.width / 3 or
+                            bounds[2] - bounds[0] < 200 or bounds[3] - bounds[1] < 200):
+                        raise CheckFailure(f'Expected large artwork beside the lock clock, found {bounds}')
+                elif bounds:
+                    raise CheckFailure(f'Lock artwork still visible in {filename}: {bounds}')
+        command(ipc + ['lockMediaCi', 'fixture', 'false'])
         dpms_log = work / 'dpms-dispatches.log'
         for allowed in (False, True):
             if allowed:
@@ -618,7 +667,7 @@ def inside(work):
             'Withheld profile locked and unlocked with zero DPMS dispatches.\n'
             'Allowed profile locked and unlocked with one stock DPMS dispatch captured by the isolated shim.\n'
         )
-        (artifacts / 'checks.json').write_text(json.dumps({'passed': True, 'baselineDiagnostics': baseline, 'baselineReloadDiagnostics': baseline_reload, 'checks': ['full-shell-baseline', 'baseline-notification-reload', 'full-shell-hot-reload', 'full-shell-cold-start', 'fresh-generation-IPC', 'production-health-IPC', 'Wayland-render', 'lighting-hover-selection-reopen', 'lighting-bottom-and-font-scale', 'equal-left-island-gaps', 'freecad-workspace-artwork', 'stats-hover-reopen', 'search-query-selection', 'search-delayed-results', 'search-enter-target', 'same-surface-stats-morph', 'fixed-exclusive-zone', 'input-mask-travel', 'animation-reversal', 'bottom-bar-morph', 'Ash-offline-and-data', 'passive-focus', 'remote-sampler-stop', 'font-scale-1.25', 'native-bar-geometry-and-pixels', 'in-process-rollback']}, indent=2))
+        (artifacts / 'checks.json').write_text(json.dumps({'passed': True, 'baselineDiagnostics': baseline, 'baselineReloadDiagnostics': baseline_reload, 'checks': ['full-shell-baseline', 'baseline-notification-reload', 'full-shell-hot-reload', 'full-shell-cold-start', 'large-spotify-lock-artwork', 'fresh-generation-IPC', 'production-health-IPC', 'Wayland-render', 'lighting-hover-selection-reopen', 'lighting-bottom-and-font-scale', 'equal-left-island-gaps', 'freecad-workspace-artwork', 'stats-hover-reopen', 'search-query-selection', 'search-delayed-results', 'search-enter-target', 'same-surface-stats-morph', 'fixed-exclusive-zone', 'input-mask-travel', 'animation-reversal', 'bottom-bar-morph', 'Ash-offline-and-data', 'passive-focus', 'remote-sampler-stop', 'font-scale-1.25', 'native-bar-geometry-and-pixels', 'in-process-rollback']}, indent=2))
         print('Full shell: baseline, hot reload, cold start and Wayland render passed', flush=True)
     except BaseException:
         try:
@@ -698,6 +747,7 @@ def check(args):
         (work / 'artifacts').mkdir()
         from PIL import Image
         Image.new('RGB', (128, 128), '#b05c40').save(work / 'artwork.png')
+        Image.new('RGB', (512, 512), '#17e8af').save(work / 'lock-artwork.png')
         (work / 'bin').mkdir()
         (work / 'dbus.conf').write_text('<busconfig><type>session</type><listen>unix:tmpdir=/tmp</listen><policy context="default"><allow own="*"/><allow send_destination="*"/><allow receive_sender="*"/></policy></busconfig>')
         state = work / 'xdg/state/quickshell/user'
