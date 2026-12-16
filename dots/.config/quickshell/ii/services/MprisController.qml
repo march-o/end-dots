@@ -17,6 +17,9 @@ import qs.modules.common
 Singleton {
 	id: root;
 	property list<MprisPlayer> players: Mpris.players.values.filter(player => isRealPlayer(player));
+    readonly property MprisPlayer playingSpotify: Mpris.players.values.find(
+        player => player.dbusName?.toLowerCase().includes("spotify") && player.isPlaying && player.trackTitle
+    ) ?? null
 	property MprisPlayer trackedPlayer: null;
 	property MprisPlayer activePlayer: trackedPlayer ?? Mpris.players.values[0] ?? null;
 	signal trackChanged(reverse: bool);

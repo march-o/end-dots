@@ -41,11 +41,16 @@ Scope {
     function verify(paired, label) {
         const cells = [];
         walk(root.strip, "workspaceCell", cells);
-        root.require(cells.length === Config.options.bar.workspaces.shown, "Missing workspace cells");
+        root.require(cells.length === Config.options.bar.workspaces.shown - (paired ? 1 : 0),
+            "Wrong number of local workspace cells");
+        root.require(!paired || !cells.some(cell => cell.wsId === 5), "Other display's workspace leaked into strip");
         const filled = cells.filter(cell => cell.backgroundTint.a > 0).map(cell => cell.wsId).sort((a,b) => a-b);
-        root.require(JSON.stringify(filled) === JSON.stringify(paired ? [5,11] : [11]),
+        root.require(JSON.stringify(filled) === JSON.stringify([11]),
             label + " filled inactive workspaces: " + JSON.stringify(filled));
         const freecad = cells.find(cell => cell.wsId === 11);
+        root.require(freecad && freecad.focused === (!paired || root.step === 0),
+            label + " has the wrong keyboard-focus marker");
+        if (root.done) return;
         const icons = [];
         walk(freecad, "workspaceAppIcon", icons);
         root.require(freecad.showingApp && icons.length === 1, "FreeCAD window missing from workspace");

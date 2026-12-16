@@ -19,6 +19,7 @@ ButtonMouseArea {
     property bool vertical: Config.options.bar.vertical
     readonly property string referenceMonitorName: HyprlandData.focusedMonitorName
         || HyprlandData.monitors.find(m => m.focused)?.name || root.screenName
+    readonly property bool focusedMonitor: screenName !== "" && screenName === referenceMonitorName
     property real workspaceButtonWidth: 32.5
     property real workspaceIconSize: Appearance.font.pixelSize.large * 1.25
     readonly property real barThickness: vertical ? Appearance.sizes.verticalBarWidth : Appearance.sizes.barHeight
@@ -27,11 +28,27 @@ ButtonMouseArea {
     acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.BackButton
     property int hoverIndex: Math.floor((vertical ? mouseY : mouseX) / workspaceButtonWidth)
 
-    function switchWorkspaceToHovered() {
-        Hyprland.dispatch(`hl.dsp.focus({workspace = ${wsModel.getWorkspaceIdAt(hoverIndex)}})`)
+    function dispatchOnMonitor(action) {
+        if (!wsModel.liveMonitorData)
+            return;
+        if (root.focusedMonitor) {
+            Hyprland.dispatch(action);
+        } else {
+            // Run both dispatchers together so relative and empty-workspace
+            // actions resolve against the display that received the input.
+            Quickshell.execDetached(["hyprctl", "eval",
+                `hl.dispatch(hl.dsp.focus({monitor = ${JSON.stringify(root.screenName)}})); hl.dispatch(${action})`]);
+        }
     }
+
+    function switchWorkspaceToHovered() {
+        const id = wsModel.workspaceIds[hoverIndex];
+        if (id !== undefined)
+            dispatchOnMonitor(`hl.dsp.focus({workspace = ${id}})`);
+    }
+
     function toggleSpecial() {
-        Hyprland.dispatch('hl.dsp.workspace.toggle_special("special")')
+        dispatchOnMonitor('hl.dsp.workspace.toggle_special("special")');
     }
     onPressed: mouse => {
         if (mouse.button === Qt.LeftButton) switchWorkspaceToHovered()
@@ -39,7 +56,7 @@ ButtonMouseArea {
         else if (mouse.button === Qt.BackButton) toggleSpecial()
     }
     onWheel: event => {
-        Hyprland.dispatch(`hl.dsp.focus({workspace = "${event.angleDelta.y < 0 ? 'r+1' : 'r-1'}"})`)
+        dispatchOnMonitor(`hl.dsp.focus({workspace = "${event.angleDelta.y < 0 ? 'r+1' : 'r-1'}"})`)
     }
 
     Box {
@@ -50,28 +67,27 @@ ButtonMouseArea {
         columnSpacing: 0
         opacity: wsModel.specialWorkspaceActive && !root.containsMouse ? 0.25 : 1
         Repeater {
-            model: wsModel.shownCount
+            model: wsModel.workspaceIds
             delegate: Item {
                 id: workspace
                 objectName: "workspaceCell"
                 required property int index
-                readonly property int wsId: wsModel.getWorkspaceIdAt(index)
+                required property int modelData
+                readonly property int wsId: modelData
                 readonly property bool active: wsId === wsModel.activeWorkspace
                 readonly property string monitorName: HyprlandData.workspaceById[wsId]?.monitor ?? ""
                 readonly property var assignedMonitor: HyprlandData.monitors.find(m => m.name === monitorName) ?? null
-                readonly property bool visibleOnMonitor: assignedMonitor?.activeWorkspace?.id === wsId
                 readonly property int displayIndex: HyprlandData.monitors.slice().sort((a, b) => a.id - b.id)
                     .findIndex(m => m.name === monitorName)
-                readonly property bool onOtherMonitor: HyprlandData.monitors.length > 1
-                    && assignedMonitor !== null && monitorName !== root.referenceMonitorName
-                readonly property color backgroundTint: active || visibleOnMonitor
-                    ? BarGlassPalette.highlightTint(GlassColors.monitorColor(!onOtherMonitor), hovered ? 0.50 : 0.40)
+                readonly property bool focused: active && root.focusedMonitor
+                readonly property color backgroundTint: active
+                    ? BarGlassPalette.highlightTint(GlassColors.monitorColor(focused), hovered ? 0.50 : 0.40)
                     : "transparent"
                 readonly property color effectiveTint: BarGlassPalette.overlayTint(backgroundTint)
                 readonly property var iconStates: BarGlassPalette.islandButtonColors(effectiveTint)
                 readonly property var textStates: BarGlassPalette.islandButtonColors(effectiveTint, 4.5)
-                readonly property bool occupied: !!wsModel.occupied[index] && wsId !== wsModel.fakeWorkspace
-                readonly property var biggestWindow: wsModel.biggestWindow[index]
+                readonly property bool occupied: HyprlandData.workspaceIds.includes(wsId)
+                readonly property var biggestWindow: HyprlandData.biggestWindowForWorkspace(wsId)
                 readonly property bool hovered: root.containsMouse && root.hoverIndex === index
                 readonly property bool showingNumber: Config.options.bar.workspaces.alwaysShowNumbers &&
                     (!Config.options.bar.workspaces.showAppIcons || !biggestWindow)
@@ -91,7 +107,7 @@ ButtonMouseArea {
                     height: 25
                     radius: 7
                     color: workspace.backgroundTint
-                    visible: workspace.active || workspace.visibleOnMonitor
+                    visible: workspace.active
                 }
 
                 Image {
@@ -143,14 +159,14 @@ ButtonMouseArea {
                     color: workspace.iconColor
                 }
                 Rectangle {
-                    // Separate the active state from the artwork's own colors.
+                    // Mark the keyboard-focused workspace independently of its artwork.
                     anchors.horizontalCenter: parent.horizontalCenter
                     anchors.bottom: parent.bottom
                     anchors.bottomMargin: (root.barThickness - Appearance.sizes.baseBarHeight) / 2 + 6
                     width: 14
                     height: 2
                     radius: 1
-                    visible: workspace.active && workspace.showingApp
+                    visible: workspace.focused
                     color: workspace.iconColor
                 }
                 PopupToolTip {
