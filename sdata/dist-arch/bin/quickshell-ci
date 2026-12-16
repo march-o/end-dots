@@ -640,10 +640,8 @@ def inside(work):
                 )
                 bounds = mask.getbbox()
                 if playing and locked:
-                    # The centered clock/card group shifts as the clock digits change.
-                    # A card before the clock would start in the left third.
-                    if (not bounds or bounds[0] <= rgb.width / 3 or
-                            bounds[2] - bounds[0] < 200 or bounds[3] - bounds[1] < 200):
+                    if (not bounds or bounds[0] <= rgb.width / 2 or
+                            bounds[2] - bounds[0] < 340 or bounds[3] - bounds[1] < 340):
                         raise CheckFailure(f'Expected large artwork beside the lock clock, found {bounds}')
                 elif bounds:
                     raise CheckFailure(f'Lock artwork still visible in {filename}: {bounds}')

@@ -15,19 +15,18 @@ AbstractBackgroundWidget {
 
     configEntryName: "clock"
 
-    implicitHeight: lockLayout.implicitHeight
-    implicitWidth: lockLayout.implicitWidth
+    implicitHeight: contentColumn.implicitHeight
+    implicitWidth: contentColumn.implicitWidth
 
     readonly property var spotify: GlobalStates.screenLocked && shouldShow ? MprisController.playingSpotify : null
-    readonly property bool mediaBesideClock: screenWidth >= contentColumn.implicitWidth + 576
 
     readonly property string clockStyle: GlobalStates.screenLocked ? Config.options.background.widgets.clock.styleLocked : Config.options.background.widgets.clock.style
     readonly property bool forceCenter: (GlobalStates.screenLocked && Config.options.lock.centerClock)
     readonly property bool shouldShow: (!Config.options.background.widgets.clock.showOnlyWhenLocked || GlobalStates.screenLocked)
     property bool wallpaperSafetyTriggered: false
     needsColText: clockStyle === "digital"
-    x: forceCenter ? ((root.screenWidth - root.width) / 2) : spotify ? Math.min(targetX, Math.max(0, screenWidth - width)) : targetX
-    y: forceCenter ? ((root.screenHeight - root.height) / 2) : spotify ? Math.min(targetY, Math.max(0, screenHeight - height)) : targetY
+    x: forceCenter ? ((root.screenWidth - root.width) / 2) : targetX
+    y: forceCenter ? ((root.screenHeight - root.height) / 2) : targetY
     visibleWhenLocked: true
 
     property var textHorizontalAlignment: {
@@ -40,123 +39,107 @@ AbstractBackgroundWidget {
         return Text.AlignHCenter;
     }
 
-    GridLayout {
-        id: lockLayout
+    Column {
+        id: contentColumn
         anchors.centerIn: parent
-        columns: root.mediaBesideClock ? 2 : 1
-        columnSpacing: 48
-        rowSpacing: 24
+        spacing: 10
 
-        Column {
-            id: contentColumn
-            Layout.alignment: Qt.AlignCenter
-            spacing: 10
-
-            FadeLoader {
-                id: cookieClockLoader
-                anchors.horizontalCenter: parent.horizontalCenter
-                shown: root.clockStyle === "cookie" && (root.shouldShow)
-                fade: false
-                sourceComponent: Column {
-                    spacing: 10
-                    CookieClock {
-                        anchors.horizontalCenter: parent.horizontalCenter
-                    }
-                    FadeLoader {
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        shown: Config.options.background.widgets.clock.quote.enable && Config.options.background.widgets.clock.quote.text !== ""
-                        sourceComponent: CookieQuote {}
-                    }
+        FadeLoader {
+            id: cookieClockLoader
+            anchors.horizontalCenter: parent.horizontalCenter
+            shown: root.clockStyle === "cookie" && (root.shouldShow)
+            fade: false
+            sourceComponent: Column {
+                spacing: 10
+                CookieClock {
+                    anchors.horizontalCenter: parent.horizontalCenter
                 }
-            }
-
-            FadeLoader {
-                id: digitalClockLoader
-                anchors.horizontalCenter: parent.horizontalCenter
-                shown: root.clockStyle === "digital" && (root.shouldShow)
-                fade: false
-                sourceComponent: DigitalClock {
-                    colText: root.colText
-                    textHorizontalAlignment: root.textHorizontalAlignment
+                FadeLoader {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    shown: Config.options.background.widgets.clock.quote.enable && Config.options.background.widgets.clock.quote.text !== ""
+                    sourceComponent: CookieQuote {}
                 }
-            }
-            StatusRow {
-                anchors.horizontalCenter: parent.horizontalCenter
             }
         }
 
-        Loader {
-            active: root.spotify !== null
-            visible: active
-            Layout.alignment: Qt.AlignCenter
-            Layout.preferredWidth: Math.min(496, Math.max(0, root.screenWidth - 48))
-            Layout.preferredHeight: Math.min(256, Layout.preferredWidth * 0.6)
-            sourceComponent: GlassPanel {
-                id: albumPanel
-                contentPadding: 16
-                wallpaperAmount: 0
-                radius: 24
+        FadeLoader {
+            id: digitalClockLoader
+            anchors.horizontalCenter: parent.horizontalCenter
+            shown: root.clockStyle === "digital" && (root.shouldShow)
+            fade: false
+            sourceComponent: DigitalClock {
+                colText: root.colText
+                textHorizontalAlignment: root.textHorizontalAlignment
+            }
+        }
+        StatusRow {
+            anchors.horizontalCenter: parent.horizontalCenter
+        }
+    }
 
-                RowLayout {
-                    anchors.fill: parent
-                    spacing: 20
+    Loader {
+        id: lockMedia
+        // Keep this out of the clock's implicit size and centering.
+        readonly property real sideWidth: Math.max(0, root.screenWidth - root.x - root.width)
+        readonly property real inset: Math.min(48, sideWidth * 0.1)
+        readonly property real coverSize: Math.min(400, width, root.screenHeight * 0.42)
 
-                    Item {
-                        id: coverFrame
-                        Layout.preferredWidth: Math.min(albumPanel.contentItem.height, albumPanel.contentItem.width * 0.48)
-                        Layout.preferredHeight: width
-                        layer.enabled: true
-                        layer.effect: OpacityMask {
-                            maskSource: Rectangle {
-                                width: coverFrame.width
-                                height: coverFrame.height
-                                radius: 14
-                            }
-                        }
+        active: root.spotify !== null && sideWidth >= 120
+        visible: active
+        width: Math.min(400, Math.max(0, sideWidth - 2 * inset))
+        x: root.width + (sideWidth - width) / 2
+        y: Math.max(0, Math.min(root.y + (root.height - height) / 2,
+            root.screenHeight - height - 90)) - root.y
 
-                        Bar.MediaArtwork {
-                            anchors.fill: parent
-                            source: root.spotify?.trackArtUrl ?? ""
-                            sourceSize: Qt.size(512, 512)
-                            fallbackSize: 64
-                            fallbackColor: albumPanel.textStatePalette.off
-                        }
-                    }
+        sourceComponent: ColumnLayout {
+            spacing: 12
 
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        Layout.minimumWidth: 0
-                        spacing: 8
-
-                        StyledText {
-                            Layout.fillWidth: true
-                            color: albumPanel.textStatePalette.off
-                            font.pixelSize: Appearance.font.pixelSize.normal
-                            text: "Spotify"
-                        }
-
-                        StyledText {
-                            Layout.fillWidth: true
-                            wrapMode: Text.Wrap
-                            maximumLineCount: 3
-                            elide: Text.ElideRight
-                            textFormat: Text.PlainText
-                            color: albumPanel.textStatePalette.off
-                            font.pixelSize: Appearance.font.pixelSize.huge
-                            font.weight: Font.DemiBold
-                            text: root.spotify?.trackTitle ?? ""
-                        }
-
-                        StyledText {
-                            Layout.fillWidth: true
-                            elide: Text.ElideRight
-                            textFormat: Text.PlainText
-                            color: albumPanel.textStatePalette.off
-                            font.pixelSize: Appearance.font.pixelSize.large
-                            text: root.spotify?.trackArtist ?? ""
-                        }
+            Item {
+                id: coverFrame
+                Layout.alignment: Qt.AlignHCenter
+                Layout.preferredWidth: lockMedia.coverSize
+                Layout.preferredHeight: lockMedia.coverSize
+                layer.enabled: true
+                layer.effect: OpacityMask {
+                    maskSource: Rectangle {
+                        width: coverFrame.width
+                        height: coverFrame.height
+                        radius: 16
                     }
                 }
+
+                Bar.MediaArtwork {
+                    anchors.fill: parent
+                    source: root.spotify?.trackArtUrl ?? ""
+                    sourceSize: Qt.size(512, 512)
+                    fallbackSize: 64
+                    fallbackColor: root.colText
+                }
+            }
+
+            ClockText {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.Wrap
+                maximumLineCount: 2
+                elide: Text.ElideRight
+                textFormat: Text.PlainText
+                color: root.colText
+                font.pixelSize: Appearance.font.pixelSize.huge * 1.25
+                font.weight: Font.DemiBold
+                text: root.spotify?.trackTitle ?? ""
+            }
+
+            ClockText {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                horizontalAlignment: Text.AlignHCenter
+                elide: Text.ElideRight
+                textFormat: Text.PlainText
+                color: root.colText
+                font.pixelSize: Appearance.font.pixelSize.large
+                text: root.spotify?.trackArtist ?? ""
             }
         }
     }
