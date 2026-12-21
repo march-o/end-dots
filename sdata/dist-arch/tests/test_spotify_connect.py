@@ -89,11 +89,16 @@ class PlaybackPolicy(unittest.TestCase):
         self.assertEqual(result['room']['uri'],'spotify:track:ROOM')
         self.assertIn('unavailable',result['warning'])
 
-    def test_stale_selected_room_does_not_hide_native_player_when_speaker_is_empty(self):
+    def test_stale_selected_room_does_not_activate_an_empty_speaker(self):
         self.speaker.update(state='paused',uri='',title='')
         self.call.side_effect=self.ns['DeviceError']('Cloud unavailable')
         result=self.ns['output']()
         self.assertFalse(result['room']['active'])
+
+    def test_local_spotify_queue_does_not_activate_during_cloud_outage(self):
+        self.speaker['source'] = ''
+        self.call.side_effect = self.ns['DeviceError']('Cloud unavailable')
+        self.assertFalse(self.ns['output']()['room']['active'])
 
     def test_partial_cloud_state_is_useful_when_speaker_readiness_is_false(self):
         self.playback['spotify']['device']='PC'
@@ -105,6 +110,7 @@ class PlaybackPolicy(unittest.TestCase):
         self.call.return_value={'service_response':{'ready':True,'playback':self.playback}}
         result=self.ns['output']()
         self.assertFalse(result['room']['connected'])
+        self.assertFalse(result['room']['active'])
         self.assertIn('reconnect',result['warning'])
 
     def test_device_listing_hides_the_silent_preparer_and_caches_cloud_reads(self):

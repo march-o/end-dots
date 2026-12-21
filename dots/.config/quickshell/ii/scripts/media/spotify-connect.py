@@ -128,10 +128,11 @@ def output():
         else:warning=response.get('reason') or 'Spotify confirmation is unavailable.'
     except DeviceError as error:warning=str(error)
     source=sp.get('device') or ''
-    active=connected is True or (bool(cache.get('room_mode')) and bool(r.get('uri')) and (not source or source==room_name))
+    observed_connect=r.get('source')=='Spotify Connect' and bool(r.get('uri'))
+    active=(connected is True and observed_connect) or (connected is None and observed_connect)
     if connected is True:save({'room_mode':True})
     elif source and source!=room_name:save({'room_mode':False})
-    if connected is False and active:warning='Living Room is outside Spotify Connect. Select it to reconnect.'
+    if connected is False and source==room_name:warning='Living Room is outside Spotify Connect. Select it to reconnect.'
     position=(sp.get('progress_ms') or 0)/1000 if connected is True else r.get('position',0)
     result={'active':active,'connected':connected,'available':r['state'] not in ['unknown','unavailable'],
         'playing':r['state']=='playing','title':sp.get('title') if connected is True else r['title'],
@@ -139,7 +140,7 @@ def output():
         'art':r['art'],'volume':r['volume'],'duration':r['duration'],
         'position':min(position,r['duration']) if r['duration'] else position,
         'can_next':'Next' in r['actions'],'can_previous':'Previous' in r['actions'],'can_seek':'SeekTime' in r['actions']}
-    return {'ok':True,'source':source,'devices':devices(params.get('devices',False)),'warning':warning,'room':result,'state':r['state']}
+    return {'ok':True,'source':source,'devices':devices(force=True) if params.get('devices') else cache.get('devices',[room_name]),'warning':warning,'room':result,'state':r['state']}
 
 try:
     action=params['action']

@@ -14,8 +14,8 @@ import Quickshell.Services.Mpris
 Item {
     id: root
     readonly property MprisPlayer spotifyPlayer: Mpris.players.values.find(p => p.dbusName?.toLowerCase().includes("spotify")) ?? null
-    readonly property var activePlayer: roomPlayback.active ? roomPlayer : (spotifyPlayer ?? MprisController.activePlayer)
-    readonly property string cleanedTitle: StringUtils.cleanMusicTitle(activePlayer?.trackTitle) || Translation.tr("No media")
+    readonly property var activePlayer: roomPlayback.active ? roomPlayer : null
+    readonly property string cleanedTitle: StringUtils.cleanMusicTitle(activePlayer?.trackTitle) || Translation.tr("Spotify")
     readonly property bool canChangeVolume: !!(activePlayer?.volumeSupported && activePlayer?.canControl)
     readonly property real volumeLevel: volumeControl.value
     property var roomPlayback: ({})
@@ -32,12 +32,12 @@ Item {
         enabled: !root.requestedSource && !transportWrite.running && root.pendingControls.length === 0
         onDispatched: { root.connectError = ""; nativeRefresh.restart() }
     }
-    Timer { id: nativeRefresh; interval: 600; onTriggered: root.refreshDevices() }
+    Timer { id: nativeRefresh; interval: 600; onTriggered: root.refreshPlayback() }
     QtObject {
         id: roomPlayer
         readonly property string trackTitle: transport.player?.trackTitle ?? root.roomPlayback.title ?? ""
         readonly property string trackArtist: transport.player?.trackArtist ?? root.roomPlayback.artist ?? ""
-        readonly property string trackArtUrl: transport.player?.trackArtUrl || root.roomPlayback.art || (root.spotifyPlayer?.trackTitle === trackTitle ? (root.spotifyPlayer?.trackArtUrl ?? "") : "")
+        readonly property string trackArtUrl: transport.player?.trackArtUrl || root.roomPlayback.art || ""
         readonly property bool isPlaying: transport.player?.isPlaying ?? root.roomPlayback.playing ?? false
         readonly property bool canControl: !!root.roomPlayback.available
         readonly property bool canGoNext: transport.player?.canGoNext ?? (canControl && !!root.roomPlayback.can_next)
@@ -51,7 +51,7 @@ Item {
         readonly property real position: transport.player?.position ?? Math.min(length, (root.roomPlayback.position ?? 0) + (isPlaying ? Math.max(0, root.positionClock - root.roomUpdatedAt) / 1000 : 0))
     }
     function controlRoom(action, value) {
-        if (root.requestedSource) return
+        if (!root.roomPlayback.active || root.requestedSource) return
         if (transport.dispatch(action, value)) { Qt.callLater(root.drainControls); return }
         if (transportWrite.running) {
             let queue = root.pendingControls.slice()
@@ -93,13 +93,11 @@ Item {
         onExited: (exitCode, exitStatus) => Qt.callLater(() => root.completeTransport(exitCode, transportWrite.reply))
     }
     function togglePlayback() {
-        if (roomPlayback.active) {
-            if (!transport.toggle()) controlRoom(roomPlayer.isPlaying ? "pause" : "play")
-        }
-        else activePlayer?.togglePlaying()
+        if (!roomPlayback.active) return
+        if (!transport.toggle()) controlRoom(roomPlayer.isPlaying ? "pause" : "play")
     }
-    function nextTrack() { if (roomPlayback.active) controlRoom("next"); else activePlayer?.next() }
-    function previousTrack() { if (roomPlayback.active) controlRoom("previous"); else activePlayer?.previous() }
+    function nextTrack() { controlRoom("next") }
+    function previousTrack() { controlRoom("previous") }
     function seekRoom(position) { controlRoom("seek", position) }
     property Item glassFrame
     property bool expanded: false
@@ -118,15 +116,10 @@ Item {
         id: volumeControl
         available: root.canChangeVolume
         observedValue: Math.max(0, Math.min(1, root.activePlayer?.volume ?? 0))
-        sourceKey: root.roomPlayback.active ? "Living Room" : (root.activePlayer?.dbusName ?? "")
+        sourceKey: root.roomPlayback.active ? "Living Room" : ""
         onWriteRequested: value => {
-            if (root.roomPlayback.active) {
-                volumeWrite.command = ["python3", Quickshell.shellPath("scripts/media/spotify-connect.py"), "room-volume", String(value)]
-                volumeWrite.running = true
-            } else {
-                root.activePlayer.volume = value
-                volumeControl.complete(true)
-            }
+            volumeWrite.command = ["python3", Quickshell.shellPath("scripts/media/spotify-connect.py"), "room-volume", String(value)]
+            volumeWrite.running = true
         }
     }
     Process {
@@ -152,27 +145,14 @@ Item {
         }
     }
     function closeCard() { expanded = false; openTimer.stop(); closeTimer.stop() }
-    property var connectDevices: ["Living Room"]
-    property string connectSource: ""
     property string connectError: ""
     property string connectWarning: ""
     property string requestedSource: ""
     property bool pendingRoomPlay: false
-    property string pendingDeviceSource: ""
-    property bool pendingDevicesRefresh: false
     property var pendingControls: []
-    function refreshDevices(includeDevices = false) {
-        if (!connect.running) {
-            connect.command = ["python3", Quickshell.shellPath("scripts/media/spotify-connect.py"), "status"]
-            if (includeDevices) connect.command = [...connect.command, "--devices"]
-            connect.running = true
-        } else if (includeDevices) root.pendingDevicesRefresh = true
-    }
-    function selectDevice(source) {
-        if (connect.running) { root.pendingDeviceSource = source; return }
-        root.requestedSource = source
-        root.connectError = ""
-        connect.command = ["python3", Quickshell.shellPath("scripts/media/spotify-connect.py"), "select", source]
+    function refreshPlayback() {
+        if (connect.running) return
+        connect.command = ["python3", Quickshell.shellPath("scripts/media/spotify-connect.py"), "status"]
         connect.running = true
     }
     function playInLivingRoom() {
@@ -182,7 +162,7 @@ Item {
         connect.command = ["python3", Quickshell.shellPath("scripts/media/spotify-connect.py"), "play-room"]
         connect.running = true
     }
-    readonly property bool connectBusy: !!requestedSource || pendingRoomPlay || !!pendingDeviceSource
+    readonly property bool connectBusy: !!requestedSource || pendingRoomPlay
     Process {
         id: connect
         property int volumeSnapshot: -1
@@ -193,14 +173,10 @@ Item {
         }
         onRunningChanged: {
             if (!running) Qt.callLater(() => {
-                if (connect.running) return
-                if (root.pendingDeviceSource) {
-                    const source = root.pendingDeviceSource
-                    root.pendingDeviceSource = ""
-                    root.selectDevice(source)
-                } else if (root.pendingRoomPlay) { root.pendingRoomPlay = false; root.playInLivingRoom() }
-                else if (root.pendingDevicesRefresh) { root.pendingDevicesRefresh = false; root.refreshDevices(true) }
-
+                if (!connect.running && root.pendingRoomPlay) {
+                    root.pendingRoomPlay = false
+                    root.playInLivingRoom()
+                }
             })
         }
         stdout: StdioCollector {
@@ -213,7 +189,7 @@ Item {
                             nativeRefresh.restart()
                             return
                         }
-                        root.connectDevices = data.devices; root.connectSource = data.source; root.connectError = ""
+                        root.connectError = ""
                         root.connectWarning = data.warning ?? ""
                         // A status request started before a volume write must not
                         // undo that write when its older snapshot arrives later.
@@ -230,13 +206,12 @@ Item {
                     // Preserve the last observation; a failed read does not mean paused.
                     root.connectWarning = root.connectError
                 }
-                if (root.connectError && root.requestedSource) card.devicesOpen = true
-                if (root.connectError || root.connectSource === root.requestedSource) root.requestedSource = ""
+                if (root.connectError || root.roomPlayback.active) root.requestedSource = ""
             }
         }
     }
-    Timer { interval: root.roomPlayback.active ? 5000 : 15000; running: root.expanded || !!root.roomPlayback.active; repeat: true; onTriggered: root.refreshDevices() }
-    Component.onCompleted: refreshDevices()
+    Timer { interval: root.roomPlayback.active ? 5000 : 15000; running: true; repeat: true; onTriggered: root.refreshPlayback() }
+    Component.onCompleted: refreshPlayback()
     function openSpotifyWorkspace() {
         root.closeCard()
         spotifyWorkspace.running = true
@@ -333,10 +308,6 @@ Item {
             onClicked: root.nextTrack()
             GlassIcon { text: "skip_next"; iconSize: 21 }
         }
-    }
-    Connections {
-        target: card
-        function onDevicesOpenChanged() { if (card.devicesOpen) root.refreshDevices(true) }
     }
     MediaCard {
         id: card

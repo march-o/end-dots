@@ -1,75 +1,23 @@
 pragma ComponentBehavior: Bound
 import qs
-import qs.services
 import qs.modules.common
 import qs.modules.common.widgets
-import qs.modules.common.functions
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
 import Qt5Compat.GraphicalEffects
 import Quickshell
-import Quickshell.Io
-import Quickshell.Wayland
-import Quickshell.Hyprland
 
 Item {
     id: root
     required property Item media
     readonly property bool hovered: cardHover.hovered
-    property bool devicesOpen: false
-    readonly property var connectDevices: root.media.connectDevices
-    readonly property string connectSource: root.media.connectSource
     readonly property string connectError: root.media.connectError || root.media.connectWarning
-    readonly property string requestedSource: root.media.requestedSource
-    function refreshDevices() { root.media.refreshDevices() }
-    function selectDevice(source) { root.media.selectDevice(source) }
-    function playInLivingRoom() { root.media.playInLivingRoom() }
-    onDevicesOpenChanged: {
-        if (devicesOpen) {
-            if (deviceScroll.contentItem) deviceScroll.contentItem.contentY = 0;
-            refreshDevices();
-        }
-    }
-    readonly property var localStreams: Audio.outputAppNodes.filter(n => /spotify/i.test(Audio.appNodeDisplayName(n)))
-    readonly property bool localPlayback: !root.media.roomPlayback.active && localStreams.length > 0
-    property list<real> levels: []
     property real phase: 0
     // Share the bar's palette-colored glass and backdrop-bound contrast checks.
     readonly property color textColor: BarGlassPalette.glassTextTone
     readonly property var statePalette: BarGlassPalette.islandButtonColors(BarGlassPalette.glassTint)
-    readonly property var textStatePalette: BarGlassPalette.islandButtonColors(BarGlassPalette.glassTint, 4.5)
-    onVisibleChanged: { if (!visible) { devicesOpen = false; levels = [] } else refreshDevices() }
-    Timer { interval: 33; running: root.visible && root.media.activePlayer?.isPlaying; repeat: true; onTriggered: root.phase += 0.055 }
-    Process {
-        running: root.visible && root.localPlayback && !!root.media.activePlayer?.isPlaying
-        command: ["cava", "-p", Quickshell.shellPath("scripts/cava/media_card_config.txt")]
-        stdout: SplitParser { onRead: data => { root.levels = data.split(";").map(Number).filter(v => Number.isFinite(v)) } }
-    }
-    component DeviceChoice: RippleButton {
-        id: choice
-        property string label
-        property string symbol: "speaker"
-        property bool selected: false
-        readonly property var choiceStates: root.textStatePalette
-        readonly property color foreground: selected
-            ? (hovered ? choiceStates.onHover : choiceStates.on)
-            : (hovered ? choiceStates.offHover : choiceStates.off)
-        Layout.fillWidth: true
-        implicitHeight: 40
-        buttonRadius: 12
-        colBackground: "transparent"
-        colBackgroundHover: "transparent"
-        colBackgroundToggled: "transparent"
-        colBackgroundToggledHover: "transparent"
-        rippleEnabled: false
-        contentItem: RowLayout {
-            spacing: 12
-            MaterialSymbol { text: choice.symbol; iconSize: 22; color: choice.foreground }
-            StyledText { Layout.fillWidth: true; text: choice.label; elide: Text.ElideRight; color: choice.foreground; font.pixelSize: 13 }
-            MaterialSymbol { visible: choice.selected; text: "check"; iconSize: 18; color: choice.foreground }
-        }
-    }
+    onVisibleChanged: { if (visible) root.media.refreshPlayback() }
+    Timer { interval: 33; running: root.visible && !!root.media.activePlayer?.isPlaying; repeat: true; onTriggered: root.phase += 0.055 }
     Item {
         id: face
         anchors.fill: parent
@@ -78,30 +26,27 @@ Item {
         Item {
             x: 8; y: parent.height - 100; width: parent.width - 16; height: 90
             WaveVisualizer {
-                points: root.localPlayback ? root.levels : Array.from({length: 24}, (_, i) => 70 + 45 * Math.sin(root.phase + i * 0.32))
+                points: Array.from({length: 24}, (_, i) => 70 + 45 * Math.sin(root.phase + i * 0.32))
                 live: root.media.activePlayer?.isPlaying ?? false
                 color: root.statePalette.on
-                maxVisualizerValue: root.localPlayback ? 1000 : 200
+                maxVisualizerValue: 200
                 opacity: 0.55
             }
         }
         Canvas {
             id: bassRings
             anchors.fill: parent
-            readonly property real bass: root.localPlayback && root.levels.length > 3
-                ? Math.min(1, (root.levels[0] + root.levels[1] + root.levels[2]) / 3000) : 0.15
             Connections { target: root; function onPhaseChanged() { bassRings.requestPaint() } }
-            onBassChanged: requestPaint()
             onPaint: {
                 const ctx = getContext("2d")
                 ctx.clearRect(0, 0, width, height)
                 if (!root.media.activePlayer?.isPlaying) return
                 const col = root.statePalette.on
                 for (let i = 0; i < 3; ++i) {
-                    const radius = 92 + i * 24 + bass * 12 + Math.sin(root.phase * 0.8 - i * 0.5) * 4
+                    const radius = 92 + i * 24 + 1.8 + Math.sin(root.phase * 0.8 - i * 0.5) * 4
                     ctx.beginPath()
                     ctx.arc(width * 0.40, height * 0.40, radius, 0, Math.PI * 2)
-                    ctx.strokeStyle = Qt.rgba(col.r, col.g, col.b, (0.075 + bass * 0.08) * (1 - i * 0.22))
+                    ctx.strokeStyle = Qt.rgba(col.r, col.g, col.b, (0.087) * (1 - i * 0.22))
                     ctx.lineWidth = 1.2
                     ctx.stroke()
                 }
@@ -111,7 +56,6 @@ Item {
             anchors.fill: parent
             anchors.margins: 18
             spacing: 8
-            visible: !root.devicesOpen
             RowLayout {
                 Layout.fillWidth: true
                 StyledText { id: headerText; text: "NOW PLAYING"; font.pixelSize: 10; font.letterSpacing: 1.5; color: root.textColor; Layout.fillWidth: true }
@@ -143,9 +87,7 @@ Item {
                     Layout.preferredHeight: 220.8
                     radius: 16
                     color: "transparent"
-                    scale: root.media.activePlayer?.isPlaying ? (root.localPlayback && root.levels.length > 3
-                        ? 1 + Math.min(0.018, (root.levels[0] + root.levels[1] + root.levels[2]) / 3000 * 0.018)
-                        : 1 + Math.sin(root.phase * 0.7) * 0.004) : 1
+                    scale: root.media.activePlayer?.isPlaying ? 1 + 0.012 * Math.sin(root.phase) : 1
                     Behavior on scale { NumberAnimation { duration: 80 } }
                     layer.enabled: true
                     layer.effect: OpacityMask { maskSource: Rectangle { width: artwork.width; height: artwork.height; radius: artwork.radius } }
@@ -223,10 +165,10 @@ Item {
                         id: livingRoomControl
                         anchors.fill: parent
                         statePalette: root.statePalette
-                        toggled: root.connectSource === "Living Room"
-                        enabled: !root.media.pendingRoomPlay
+                        toggled: !!root.media.roomPlayback.active
+                        enabled: !root.media.connectBusy
                         Accessible.name: "Play in Living Room"
-                        onClicked: root.playInLivingRoom()
+                        onClicked: root.media.playInLivingRoom()
                         GlassIcon { text: "speaker"; iconSize: 24 }
                     }
                     PopupToolTip {
@@ -235,71 +177,14 @@ Item {
                         text: "Play in Living Room"
                     }
                 }
-                GlassButton {
-                    id: deviceControl
-                    statePalette: root.statePalette
-                    toggled: root.devicesOpen
-                    onClicked: root.devicesOpen = !root.devicesOpen
-                    GlassIcon { text: "devices"; iconSize: 24 }
-                }
             }
-            StyledText { id: footerText; text: root.requestedSource ? "CONNECTING · " + root.requestedSource.toUpperCase() : root.localPlayback ? "LIVE AUDIO · LOCAL OUTPUT" : "AMBIENT · " + (root.connectSource || "REMOTE PLAYBACK").toUpperCase(); font.pixelSize: 8; font.letterSpacing: 0.6; color: root.textColor }
-        }
-        Rectangle {
-            anchors.fill: parent
-            anchors.margins: 10
-            radius: 18
-            visible: root.devicesOpen
-            color: "transparent"
-            ScrollView {
-                id: deviceScroll
-                anchors.fill: parent
-                anchors.margins: 18
-                contentWidth: availableWidth
-                clip: true
-                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-                ColumnLayout {
-                    width: deviceScroll.availableWidth
-                    spacing: 10
-                StyledText { id: devicesTitle; text: "Playback devices"; font.pixelSize: 20; color: root.textColor }
-                StyledText { id: connectHeading; text: "SPOTIFY CONNECT"; font.pixelSize: 10; color: root.textColor }
-                Repeater {
-                    model: root.connectDevices
-                    delegate: DeviceChoice {
-                        required property string modelData
-                        label: modelData
-                        selected: root.connectSource === modelData
-                        symbol: /pc|computer|laptop/i.test(modelData) ? "computer" : /phone/i.test(modelData) ? "smartphone" : "speaker"
-                        enabled: !root.media.connectBusy
-                        onClicked: { if (root.connectSource !== modelData) root.selectDevice(modelData) }
-                    }
-                }
-                StyledText { Layout.fillWidth: true; visible: root.media.connectBusy || !!root.connectError || !!root.requestedSource; text: root.connectError || (root.requestedSource ? "Switching to " + root.requestedSource + "…" : "Refreshing devices…"); wrapMode: Text.Wrap; font.pixelSize: 11; color: root.textColor }
-                StyledText { id: outputsHeading; text: "THIS COMPUTER"; font.pixelSize: 10; color: root.textColor }
-                Repeater {
-                    model: Audio.outputDevices
-                    delegate: DeviceChoice {
-                        required property var modelData
-                        label: Audio.friendlyDeviceName(modelData)
-                        symbol: "volume_up"
-                        selected: Audio.sink === modelData
-                        onClicked: Audio.setDefaultSink(modelData)
-                    }
-                }
-                Item { Layout.fillHeight: true }
-                DeviceChoice {
-                    label: "Refresh devices"
-                    symbol: "refresh"
-                    enabled: !root.media.connectBusy
-                    onClicked: root.refreshDevices()
-                }
-                StyledText { Layout.fillWidth: true; text: "Spotify Connect"; font.pixelSize: 11; color: root.textColor; horizontalAlignment: Text.AlignHCenter }
-                DeviceChoice {
-                    label: "Back to music"
-                    symbol: "arrow_back"
-                    onClicked: root.devicesOpen = false
-                }
-                }
+            StyledText {
+                id: footerText
+                Layout.fillWidth: true
+                elide: Text.ElideRight
+                text: root.media.connectBusy ? "Connecting to Living Room…" : root.connectError || "Spotify · Living Room"
+                font.pixelSize: 10
+                color: root.textColor
             }
         }
     }
