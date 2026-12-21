@@ -5,7 +5,6 @@ import qs.modules.common.widgets
 import QtQuick
 import QtQuick.Layouts
 import Qt5Compat.GraphicalEffects
-import Quickshell
 
 Item {
     id: root
@@ -58,7 +57,7 @@ Item {
             spacing: 8
             RowLayout {
                 Layout.fillWidth: true
-                StyledText { id: headerText; text: "NOW PLAYING"; font.pixelSize: 10; font.letterSpacing: 1.5; color: root.textColor; Layout.fillWidth: true }
+                StyledText { id: headerText; text: root.media.activePlayer ? "NOW PLAYING" : (root.media.lastTrack ? "LAST PLAYED" : "SPOTIFY"); font.pixelSize: 10; font.letterSpacing: 1.5; color: root.textColor; Layout.fillWidth: true }
                 MaterialSymbol { id: activityGlyph; text: "graphic_eq"; iconSize: 18; color: root.statePalette.on }
                 GlassButton {
                     id: closeControl
@@ -93,7 +92,7 @@ Item {
                     layer.effect: OpacityMask { maskSource: Rectangle { width: artwork.width; height: artwork.height; radius: artwork.radius } }
                     MediaArtwork {
                         anchors.fill: parent
-                        source: root.media.activePlayer?.trackArtUrl ?? ""
+                        source: root.media.trackArtUrl
                         sourceSize: Qt.size(512, 512)
                         fallbackSize: 60
                         fallbackColor: root.statePalette.off
@@ -123,7 +122,7 @@ Item {
                 }
             }
             StyledText { id: titleText; Layout.fillWidth: true; text: root.media.cleanedTitle; elide: Text.ElideRight; font.pixelSize: 17; font.weight: Font.DemiBold; color: root.textColor }
-            StyledText { id: artistText; Layout.fillWidth: true; text: root.media.activePlayer?.trackArtist ?? ""; elide: Text.ElideRight; font.pixelSize: 12; color: root.textColor }
+            StyledText { id: artistText; Layout.fillWidth: true; text: root.media.trackArtist; elide: Text.ElideRight; font.pixelSize: 12; color: root.textColor }
             MediaProgress {
                 id: songProgress
                 player: root.media.activePlayer
@@ -146,7 +145,8 @@ Item {
                     id: pauseControl
                     statePalette: root.statePalette
                     toggled: root.media.activePlayer?.isPlaying ?? false
-                    enabled: root.media.activePlayer?.canControl ?? false
+                    enabled: root.media.canTogglePlayback
+                    Accessible.name: root.media.activePlayer?.isPlaying ? "Pause Spotify" : "Resume Spotify in Living Room"
                     onClicked: root.media.togglePlayback()
                     GlassIcon { text: root.media.activePlayer?.isPlaying ? "pause" : "play_arrow"; iconSize: 32 }
                 }
@@ -158,25 +158,6 @@ Item {
                     GlassIcon { text: "skip_next"; iconSize: 26 }
                 }
                 Item { Layout.fillWidth: true }
-                Item {
-                    implicitWidth: livingRoomControl.implicitWidth
-                    implicitHeight: livingRoomControl.implicitHeight
-                    GlassButton {
-                        id: livingRoomControl
-                        anchors.fill: parent
-                        statePalette: root.statePalette
-                        toggled: !!root.media.roomPlayback.active
-                        enabled: !root.media.connectBusy
-                        Accessible.name: "Play in Living Room"
-                        onClicked: root.media.playInLivingRoom()
-                        GlassIcon { text: "speaker"; iconSize: 24 }
-                    }
-                    PopupToolTip {
-                        extraVisibleCondition: livingRoomControl.hovered
-                        anchorEdges: Edges.Bottom
-                        text: "Play in Living Room"
-                    }
-                }
             }
             StyledText {
                 id: footerText

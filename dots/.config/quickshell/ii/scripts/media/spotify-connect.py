@@ -115,6 +115,30 @@ def devices(force=False):
         except DeviceError:pass
     return names
 
+def last_track(current):
+    previous=cache.get('last_room_track')
+    if current:
+        if current!=previous:save({'last_room_track':current})
+        return current
+    if previous or time.time()-cache.get('room_history_checked_at',0)<300:return previous
+    from datetime import datetime,timedelta,timezone
+    since=(datetime.now(timezone.utc)-timedelta(days=7)).isoformat()
+    query=urllib.parse.urlencode({'filter_entity_id':room_entity})
+    try:
+        history=call('history/period/'+urllib.parse.quote(since,safe='')+'?'+query,timeout=3)
+    except DeviceError:
+        save({'room_history_checked_at':time.time()})
+        return None
+    for series in history if isinstance(history,list) else []:
+        for entry in reversed(series):
+            attrs=entry.get('attributes',{})
+            if attrs.get('source')=='Spotify Connect' and attrs.get('media_title'):
+                previous={'title':attrs['media_title'],'artist':attrs.get('media_artist') or '', 'art':''}
+                break
+        if previous:break
+    save({'last_room_track':previous,'room_history_checked_at':time.time()})
+    return previous
+
 def output():
     # Speaker reads and canonical cloud confirmation are read-only. A cloud
     # outage is unknown confirmation, never evidence that playback stopped.
@@ -140,13 +164,15 @@ def output():
         'art':r['art'],'volume':r['volume'],'duration':r['duration'],
         'position':min(position,r['duration']) if r['duration'] else position,
         'can_next':'Next' in r['actions'],'can_previous':'Previous' in r['actions'],'can_seek':'SeekTime' in r['actions']}
+    current={'title':result['title'],'artist':result['artist'],'art':result['art']} if active and result['title'] else None
+    result['last_track']=last_track(current)
     return {'ok':True,'source':source,'devices':devices(force=True) if params.get('devices') else cache.get('devices',[room_name]),'warning':warning,'room':result,'state':r['state']}
 
 try:
     action=params['action']
     if action=='status':result=output()
     elif action=='room-control':result=control(params['control'],params.get('value'))
-    elif action=='play-room':result=play_room()
+    elif action=='play-room':result=play_room(resume=True)
     else:result=select(params['source'])
     print(json.dumps(result))
 except DeviceError as error:print(json.dumps({'ok':False,'error':str(error)}))

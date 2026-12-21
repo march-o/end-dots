@@ -15,7 +15,11 @@ Item {
     id: root
     readonly property MprisPlayer spotifyPlayer: Mpris.players.values.find(p => p.dbusName?.toLowerCase().includes("spotify")) ?? null
     readonly property var activePlayer: roomPlayback.active ? roomPlayer : null
-    readonly property string cleanedTitle: StringUtils.cleanMusicTitle(activePlayer?.trackTitle) || Translation.tr("Spotify")
+    readonly property var lastTrack: roomPlayback.last_track ?? null
+    readonly property string trackArtist: activePlayer ? activePlayer.trackArtist : (lastTrack?.artist ?? "")
+    readonly property string trackArtUrl: activePlayer ? activePlayer.trackArtUrl : (lastTrack?.art ?? "")
+    readonly property string cleanedTitle: StringUtils.cleanMusicTitle(activePlayer ? activePlayer.trackTitle : lastTrack?.title) || Translation.tr("Spotify")
+    readonly property bool canTogglePlayback: !connectBusy && (activePlayer?.canControl ?? true)
     readonly property bool canChangeVolume: !!(activePlayer?.volumeSupported && activePlayer?.canControl)
     readonly property real volumeLevel: volumeControl.value
     property var roomPlayback: ({})
@@ -93,7 +97,11 @@ Item {
         onExited: (exitCode, exitStatus) => Qt.callLater(() => root.completeTransport(exitCode, transportWrite.reply))
     }
     function togglePlayback() {
-        if (!roomPlayback.active) return
+        if (root.connectBusy) return
+        if (!root.roomPlayback.active) {
+            playInLivingRoom()
+            return
+        }
         if (!transport.toggle()) controlRoom(roomPlayer.isPlaying ? "pause" : "play")
     }
     function nextTrack() { controlRoom("next") }
@@ -265,7 +273,7 @@ Item {
             // Image implicit size participates in RowLayout sizing. Keep the
             // decode size independent of that feedback, especially at 1.5 DPR.
             sourceSize: Qt.size(52, 52)
-            source: root.activePlayer?.trackArtUrl ?? ""
+            source: root.trackArtUrl
             fallbackColor: root.iconStates.off
         }
         StyledText {
@@ -296,7 +304,8 @@ Item {
             implicitWidth: 25
             implicitHeight: 30
             toggled: root.activePlayer?.isPlaying ?? false
-            enabled: root.activePlayer?.canControl ?? false
+            enabled: root.canTogglePlayback
+            Accessible.name: root.activePlayer?.isPlaying ? "Pause Spotify" : "Resume Spotify in Living Room"
             onClicked: root.togglePlayback()
             GlassIcon { text: root.activePlayer?.isPlaying ? "pause" : "play_arrow"; iconSize: 22 }
         }

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 import unittest
+import urllib.parse
 from unittest.mock import Mock, patch
 
 SCRIPT=Path(__file__).resolve().parents[3]/'dots/.config/quickshell/ii/scripts/media/spotify-connect.py'
@@ -18,7 +19,7 @@ class PlaybackPolicy(unittest.TestCase):
     def setUp(self):
         tree=ast.parse(module.REMOTE)
         tree.body=[n for n in tree.body if isinstance(n,(ast.FunctionDef,ast.ClassDef))]
-        self.ns={'time':time,'room_entity':'media_player.room','room_name':'Living Room',
+        self.ns={'time':time,'urllib':urllib,'room_entity':'media_player.room','room_name':'Living Room',
                  'music':{'account_entity':'media_player.spotifyplus','preparation_device':'ash-music'},
                  'params':{},'cache':{'room_mode':True}}
         exec(compile(tree,'remote-policy','exec'),self.ns)
@@ -112,6 +113,25 @@ class PlaybackPolicy(unittest.TestCase):
         self.assertFalse(result['room']['connected'])
         self.assertFalse(result['room']['active'])
         self.assertIn('reconnect',result['warning'])
+
+    def test_idle_uses_verified_last_track_without_activating_transport(self):
+        track = {'title': 'Last Spotify track', 'artist': 'Artist', 'art': 'cover'}
+        self.ns['cache']['last_room_track'] = track
+        self.speaker.update(state='paused', uri='', source='', title='')
+        self.call.return_value = {'service_response': {'playback': {'spotify': {}, 'sonos': {}}}}
+        room = self.ns['output']()['room']
+        self.assertFalse(room['active'])
+        self.assertEqual(room['last_track'], track)
+        self.call.assert_called_once()
+
+    def test_history_seeds_only_living_room_spotify_connect_tracks(self):
+        self.call.return_value = [[
+            {'attributes': {'media_title': 'Spotify song', 'media_artist': 'Artist', 'source': 'Spotify Connect'}},
+            {'attributes': {'media_title': 'TV', 'source': 'TV'}},
+        ]]
+        track = self.ns['last_track'](None)
+        self.assertEqual(track, {'title': 'Spotify song', 'artist': 'Artist', 'art': ''})
+        self.assertIn('filter_entity_id=media_player.room', self.call.call_args.args[0])
 
     def test_device_listing_hides_the_silent_preparer_and_caches_cloud_reads(self):
         self.ns['cache']={}

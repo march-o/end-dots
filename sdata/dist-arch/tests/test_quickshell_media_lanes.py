@@ -12,7 +12,7 @@ QML=Path(__file__).resolve().parents[3]/'dots/.config/quickshell/ii/modules/ii/b
 class MediaLanes(unittest.TestCase):
     def evaluate(self,expression,native=False):
         qml=QML.read_text();methods=[]
-        for name in ['controlRoom','drainControls','completeTransport','refreshPlayback','playInLivingRoom']:
+        for name in ['controlRoom','drainControls','completeTransport','refreshPlayback','playInLivingRoom','togglePlayback']:
             match=re.search(r'^    function '+name+r'\((.*?)\) \{(.*?)^    \}',qml,re.M|re.S)
             self.assertIsNotNone(match,name)
             methods.append('function '+name+'('+match[1]+'){'+match[2]+'}\nroot.'+name+'='+name+';')
@@ -53,5 +53,9 @@ const Qt={callLater:f=>f()};const Quickshell={shellPath:p=>p};
 
     def test_idle_widget_cannot_dispatch_transport(self):
         self.assertEqual(self.evaluate("root.roomPlayback.active=false;controlRoom('next');return [calls,transportWrite.running];",native=True),[[],False])
+
+    def test_play_button_on_idle_requests_living_room_resume(self):
+        result = self.evaluate("connect.running=false;root.roomPlayback.active=false;togglePlayback();return [root.requestedSource,connect.command.at(-1),transportWrite.running];")
+        self.assertEqual(result, ['Living Room', 'play-room', False])
 
 if __name__=='__main__':unittest.main()
