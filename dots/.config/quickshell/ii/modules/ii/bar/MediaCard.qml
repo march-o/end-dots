@@ -1,5 +1,6 @@
 pragma ComponentBehavior: Bound
 import qs
+import qs.services
 import qs.modules.common
 import qs.modules.common.widgets
 import QtQuick
@@ -10,12 +11,12 @@ Item {
     id: root
     required property Item media
     readonly property bool hovered: cardHover.hovered
-    readonly property string connectError: root.media.connectError || root.media.connectWarning
+    readonly property string connectError: LivingRoomSpotify.connectError || LivingRoomSpotify.connectWarning
     property real phase: 0
     // Share the bar's palette-colored glass and backdrop-bound contrast checks.
     readonly property color textColor: BarGlassPalette.glassTextTone
     readonly property var statePalette: BarGlassPalette.islandButtonColors(BarGlassPalette.glassTint)
-    onVisibleChanged: { if (visible) root.media.refreshPlayback() }
+    onVisibleChanged: { if (visible) LivingRoomSpotify.refreshPlayback() }
     Timer { interval: 33; running: root.visible && !!root.media.activePlayer?.isPlaying; repeat: true; onTriggered: root.phase += 0.055 }
     Item {
         id: face
@@ -111,13 +112,13 @@ Item {
                         id: volumeSlider
                         Layout.alignment: Qt.AlignHCenter
                         vertical: true
-                        available: root.media.canChangeVolume
-                        value: root.media.volumeLevel
+                        available: LivingRoomSpotify.canChangeVolume
+                        value: LivingRoomSpotify.volumeLevel
                         statePalette: root.statePalette
                         Layout.preferredHeight: 180.8
-                        onMoved: volume => root.media.setVolume(volume)
+                        onMoved: volume => LivingRoomSpotify.setVolume(volume)
                     }
-                    StyledText { id: volumeText; Layout.alignment: Qt.AlignHCenter; text: root.media.canChangeVolume ? Math.round(root.media.volumeLevel * 100) + "%" : "—"; font.pixelSize: 10; color: root.textColor }
+                    StyledText { id: volumeText; Layout.alignment: Qt.AlignHCenter; text: LivingRoomSpotify.canChangeVolume ? Math.round(LivingRoomSpotify.volumeLevel * 100) + "%" : "—"; font.pixelSize: 10; color: root.textColor }
                     MaterialSymbol { id: volumeGlyph; Layout.alignment: Qt.AlignHCenter; text: "volume_up"; iconSize: 18; color: root.statePalette.off }
                 }
             }
@@ -126,7 +127,7 @@ Item {
             MediaProgress {
                 id: songProgress
                 player: root.media.activePlayer
-                seekHandler: root.media.roomPlayback.active ? root.media.seekRoom : null
+                seekHandler: root.media.activePlayer ? LivingRoomSpotify.seekRoom : null
                 foreground: root.textColor
                 accent: root.statePalette.on
                 active: root.visible && !!root.media.activePlayer?.isPlaying
@@ -138,23 +139,23 @@ Item {
                     id: previousControl
                     statePalette: root.statePalette
                     enabled: root.media.activePlayer?.canGoPrevious ?? false
-                    onClicked: root.media.previousTrack()
+                    onClicked: LivingRoomSpotify.previousTrack()
                     GlassIcon { text: "skip_previous"; iconSize: 26 }
                 }
                 GlassButton {
                     id: pauseControl
                     statePalette: root.statePalette
                     toggled: root.media.activePlayer?.isPlaying ?? false
-                    enabled: root.media.canTogglePlayback
+                    enabled: LivingRoomSpotify.canTogglePlayback
                     Accessible.name: root.media.activePlayer?.isPlaying ? "Pause Spotify" : "Resume Spotify in Living Room"
-                    onClicked: root.media.togglePlayback()
+                    onClicked: LivingRoomSpotify.togglePlayback()
                     GlassIcon { text: root.media.activePlayer?.isPlaying ? "pause" : "play_arrow"; iconSize: 32 }
                 }
                 GlassButton {
                     id: nextControl
                     statePalette: root.statePalette
                     enabled: root.media.activePlayer?.canGoNext ?? false
-                    onClicked: root.media.nextTrack()
+                    onClicked: LivingRoomSpotify.nextTrack()
                     GlassIcon { text: "skip_next"; iconSize: 26 }
                 }
                 Item { Layout.fillWidth: true }
@@ -163,7 +164,7 @@ Item {
                 id: footerText
                 Layout.fillWidth: true
                 elide: Text.ElideRight
-                text: root.media.connectBusy ? "Connecting to Living Room…" : root.connectError || "Spotify · Living Room"
+                text: LivingRoomSpotify.connectBusy ? "Connecting to Living Room…" : root.connectError || "Spotify · Living Room"
                 font.pixelSize: 10
                 color: root.textColor
             }

@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import unittest
 
-QML=Path(__file__).resolve().parents[3]/'dots/.config/quickshell/ii/modules/ii/bar/Media.qml'
+QML=Path(__file__).resolve().parents[3]/'dots/.config/quickshell/ii/services/LivingRoomSpotify.qml'
 
 @unittest.skipUnless(shutil.which('node'),'Node is required to execute QML JavaScript handlers')
 class MediaLanes(unittest.TestCase):

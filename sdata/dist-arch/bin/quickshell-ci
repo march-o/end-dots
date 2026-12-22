@@ -123,14 +123,18 @@ def inject_probe(tree, revision):
             Config.options.lock.security.passwordless = true;
         }
         function allowDisplayPowerOff(value: bool): void { Config.options.lock.allowDisplayPowerOff = value; }
-        function mediaContext(level: real, expanded: bool): string {
+        function findMedia(): var {
             let media = null;
             function walk(item) {
-                if (item.cleanedTitle !== undefined && item.roomPlayback !== undefined) media = item;
+                if (item.cleanedTitle !== undefined) media = item;
                 for (const child of item.children ?? []) walk(child);
             }
             for (const window of GlobalFocusGrab.persistent) walk(window.contentItem);
             if (!media) throw Error("No production media widget");
+            return media;
+        }
+        function mediaContext(level: real, expanded: bool): string {
+            const media = findMedia();
             // Deterministic data in the isolated bus/network namespace only. No real player writes.
             media.roomPlayback = { active: true, available: true, playing: false,
                 title: "In Rainbows", artist: "Radiohead", art: "file:///work/artwork.png",
@@ -259,11 +263,9 @@ def inject_probe(tree, revision):
     }
 """
     if revision == 'candidate':
-        service = tree / 'services/MprisController.qml'
-        service.write_text(service.read_text().replace(
-            'readonly property MprisPlayer playingSpotify: Mpris.players',
-            'property var ciSpotify: null\n    readonly property var playingSpotify: ciSpotify ?? Mpris.players',
-        ))
+        hook = hook.replace('media.roomPlayback =', 'LivingRoomSpotify.roomPlayback =').replace(
+            'volume: media.volumeLevel', 'volume: LivingRoomSpotify.volumeLevel'
+        )
         hook += """
     property IpcHandler ciLockMedia: IpcHandler {
         target: "lockMediaCi"
@@ -271,11 +273,15 @@ def inject_probe(tree, revision):
             Config.options.background.widgets.clock.enable = true;
             Config.options.background.widgets.clock.styleLocked = "digital";
             Config.options.lock.centerClock = true;
-            MprisController.ciSpotify = playing ? {
-                trackTitle: "Everything in Its Right Place",
-                trackArtist: "Radiohead",
-                trackArtUrl: "file:///work/lock-artwork.png"
-            } : null;
+            LivingRoomSpotify.roomPlayback = {
+                active: true, available: true, playing: playing,
+                title: "Everything in Its Right Place", artist: "Radiohead", art: "file:///work/lock-artwork.png"
+            };
+        }
+        function barPlayback(): string {
+            const media = ciProbe.findMedia();
+            return JSON.stringify({ title: media.cleanedTitle, artist: media.trackArtist,
+                art: media.trackArtUrl, playing: media.activePlayer?.isPlaying });
         }
     }
 """
@@ -621,9 +627,14 @@ def inside(work):
             if lock_state.read_text() != expected or active != str(expected == 'locked').lower():
                 raise CheckFailure(f'Lock state did not match the recovery marker after {action}')
         from PIL import Image, ImageChops
+        command(ipc + ['lockMediaCi', 'fixture', 'true'])
+        playback = json.loads(command(ipc + ['lockMediaCi', 'barPlayback']).stdout)
+        if playback != {'title': 'Everything in Its Right Place', 'artist': 'Radiohead',
+                        'art': 'file:///work/lock-artwork.png', 'playing': True}:
+            raise CheckFailure(f'The bar did not show the shared Living Room track: {playback}')
         for filename, playing, locked in (
             ('lock-spotify.png', True, True),
-            ('lock-spotify-idle.png', False, True),
+            ('lock-spotify-paused.png', False, True),
             ('unlocked-spotify.png', True, False),
         ):
             command(ipc + ['lockMediaCi', 'fixture', str(playing).lower()])
@@ -643,6 +654,10 @@ def inside(work):
                     if (not bounds or bounds[0] <= rgb.width / 2 or
                             bounds[2] - bounds[0] < 340 or bounds[3] - bounds[1] < 340):
                         raise CheckFailure(f'Expected large artwork beside the lock clock, found {bounds}')
+                elif playing:
+                    # The same artwork should now occupy only the compact bar cover.
+                    if not bounds or bounds[2] - bounds[0] > 28 or bounds[3] > 50:
+                        raise CheckFailure(f'Expected only the compact Spotify bar cover, found {bounds}')
                 elif bounds:
                     raise CheckFailure(f'Lock artwork still visible in {filename}: {bounds}')
         command(ipc + ['lockMediaCi', 'fixture', 'false'])

@@ -220,6 +220,7 @@ configure_quickshell_shell() {
       modules/ii/lock/Lock.qml \
       modules/ii/lock/LockSurface.qml \
       services/MprisController.qml \
+      services/LivingRoomSpotify.qml \
       modules/ii/wallpaperSelector/WallpaperSelector.qml \
       modules/ii/wallpaperSelector/WallpaperSelectorContent.qml \
       modules/ii/wallpaperSelector/WallpaperDirectoryItem.qml \
