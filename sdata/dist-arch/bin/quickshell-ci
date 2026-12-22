@@ -178,6 +178,11 @@ def inject_probe(tree, revision):
             for (const window of GlobalFocusGrab.persistent) walk(window.contentItem);
             return found;
         }
+        function mediaCoverCenter(): string {
+            const cover = covers()[0];
+            const point = cover.mapToItem(null, cover.width / 2, cover.height / 2);
+            return JSON.stringify([Math.round(point.x), Math.round(point.y)]);
+        }
         function loadArtwork(): void {
             const items = covers();
             if (!items.length) throw Error("No production media cover found");
@@ -545,6 +550,42 @@ def inside(work):
         if json.loads(reply).get('revision') != 'candidate':
             raise CheckFailure('IPC still belongs to the old generation')
         production_health(current)
+        # Exercise the actual cover click with Spotify closed, then hidden and visible.
+        spotify_state = work / 'spotify-window'
+        spotify_log = work / 'spotify-dispatches.log'
+        launch = 'hl.dsp.exec_cmd("spotify")'
+        show = 'hl.dsp.workspace.toggle_special("spotify")'
+        ipc = ['qs', '-p', str(current), 'ipc', 'call']
+        x, y = json.loads(command(ipc + ['localCi', 'mediaCoverCenter']).stdout)
+        command(['swaymsg', 'seat', 'seat0', 'cursor', 'set', str(x), str(y)])
+        def click_cover():
+            command(['swaymsg', 'seat', 'seat0', 'cursor', 'press', 'button1'])
+            command(['swaymsg', 'seat', 'seat0', 'cursor', 'release', 'button1'])
+        def spotify_calls():
+            return spotify_log.read_text().splitlines() if spotify_log.is_file() else []
+        def require_spotify_calls(expected):
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and spotify_calls() != expected:
+                time.sleep(.05)
+            if spotify_calls() != expected:
+                raise CheckFailure(f'Expected Spotify actions {expected}, got {spotify_calls()}')
+        spotify_state.write_text('closed')
+        click_cover()
+        require_spotify_calls([launch])
+        click_cover()
+        time.sleep(.4)
+        if spotify_calls() != [launch]:
+            raise CheckFailure('The Spotify cover relaunched or tried to show an empty workspace')
+        spotify_state.write_text('hidden')
+        require_spotify_calls([launch, show])
+        click_cover()
+        time.sleep(.4)
+        if spotify_calls() != [launch, show]:
+            raise CheckFailure('The Spotify cover toggled away the visible workspace')
+        spotify_state.write_text('hidden')
+        click_cover()
+        require_spotify_calls([launch, show, show])
+        spotify_state.unlink()
         exercise_lighting(current, artifacts)
         command(['qs', '-p', str(current), 'ipc', 'call', 'lightingCi', 'position', 'true'])
         time.sleep(.5)
@@ -773,15 +814,29 @@ def check(args):
         # Supply compositor read data, never a connection to the user's Hyprland.
         shim = '''#!/usr/bin/python3
 import json,sys
+from pathlib import Path
 monitor={"id":0,"name":"HEADLESS-1","width":1600,"height":1000,"x":0,"y":0,"scale":1,"focused":True,"dpmsStatus":True,"reserved":[0,50,0,0],"activeWorkspace":{"id":1,"name":"1"},"specialWorkspace":{"id":0,"name":""}}
 args=sys.argv[1:]
+spotify = Path('/work/spotify-window')
+room = {"id":-98,"name":"special:spotify"}
 if args and args[0] in ("dispatch", "eval") and any("hl.dsp.dpms" in arg for arg in args):
     with open("/work/dpms-dispatches.log", "a") as log:
         print(json.dumps(args), file=log)
     print("ok")
-elif "monitors" in args: print(json.dumps([monitor]))
+elif args in (["dispatch", 'hl.dsp.exec_cmd("spotify")'], ["dispatch", 'hl.dsp.workspace.toggle_special("spotify")']):
+    with open('/work/spotify-dispatches.log', 'a') as log:
+        if args[1].startswith('hl.dsp.workspace'):
+            spotify.write_text('visible')
+        print(args[1], file=log)
+    print("ok")
+elif "monitors" in args:
+    if spotify.is_file() and spotify.read_text() == 'visible':
+        monitor["specialWorkspace"] = room
+    print(json.dumps([monitor]))
 elif "workspaces" in args: print(json.dumps([{"id":1,"name":"1","monitor":"HEADLESS-1","monitorID":0,"windows":0}]))
-elif "clients" in args: print("[]")
+elif "clients" in args:
+    windows = [{"mapped":True,"class":"Spotify","workspace":room}] if spotify.is_file() and spotify.read_text() in ('hidden','visible') else []
+    print(json.dumps(windows))
 elif "activewindow" in args: print("{}")
 elif "activeworkspace" in args: print(json.dumps({"id":1,"name":"1","monitor":"HEADLESS-1"}))
 elif "devices" in args: print(json.dumps({"keyboards":[{"main":True,"layout":"us","active_keymap":"English (US)"}]}))

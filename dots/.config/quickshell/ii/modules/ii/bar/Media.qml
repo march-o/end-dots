@@ -8,7 +8,6 @@ import QtQuick
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
-import Quickshell.Hyprland
 
 Item {
     id: root
@@ -38,9 +37,52 @@ Item {
     implicitWidth: 240
     implicitHeight: 30
     function closeCard() { expanded = false; openTimer.stop(); closeTimer.stop() }
+
+    property double spotifyLaunchDeadline: 0
     function openSpotifyWorkspace() {
         root.closeCard()
-        spotifyWorkspace.running = true
+        if (!spotifyClients.running && !spotifyWorkspace.running && !spotifyLaunchPoll.running)
+            spotifyClients.running = true
+    }
+
+    Timer {
+        id: spotifyLaunchPoll
+        interval: 250
+        onTriggered: spotifyClients.running = true
+    }
+    Process {
+        id: spotifyClients
+        command: ["hyprctl", "clients", "-j"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                try {
+                    if (GlobalStates.screenLocked) {
+                        root.spotifyLaunchDeadline = 0
+                        return
+                    }
+                    const spotify = JSON.parse(text).find(client => client.mapped
+                        && /^spotify$/i.test(client.class)
+                        && client.workspace?.name === "special:spotify")
+                    if (spotify) {
+                        root.spotifyLaunchDeadline = 0
+                        spotifyWorkspace.running = true
+                    } else if (root.spotifyLaunchDeadline === 0) {
+                        // The Hyprland Spotify rule places the app silently in special:spotify.
+                        // An empty special workspace cannot be shown until a window maps there.
+                        root.spotifyLaunchDeadline = Date.now() + 10000
+                        spotifyDispatch.exec(["hyprctl", "dispatch", 'hl.dsp.exec_cmd("spotify")'])
+                        spotifyLaunchPoll.start()
+                    } else if (Date.now() < root.spotifyLaunchDeadline) {
+                        spotifyLaunchPoll.start()
+                    } else {
+                        root.spotifyLaunchDeadline = 0
+                    }
+                } catch (e) {
+                    root.spotifyLaunchDeadline = 0
+                    console.warn("Unable to find Spotify window:", e)
+                }
+            }
+        }
     }
     Process {
         id: spotifyWorkspace
@@ -48,16 +90,17 @@ Item {
         stdout: StdioCollector {
             onStreamFinished: {
                 try {
-                    const monitor = JSON.parse(text).find(m => m.focused)
-                    // Opening the cover must not toggle an already visible Spotify away.
-                    if (monitor && monitor.specialWorkspace?.name !== "special:spotify")
-                        Hyprland.dispatch('hl.dsp.workspace.toggle_special("spotify")')
+                    const monitors = JSON.parse(text)
+                    if (!GlobalStates.screenLocked && monitors.some(m => m.focused)
+                        && !monitors.some(m => m.specialWorkspace?.name === "special:spotify"))
+                        spotifyDispatch.exec(["hyprctl", "dispatch", 'hl.dsp.workspace.toggle_special("spotify")'])
                 } catch (e) {
                     console.warn("Unable to open Spotify workspace:", e)
                 }
             }
         }
     }
+    Process { id: spotifyDispatch }
     Timer { id: openTimer; interval: 180; onTriggered: root.expanded = true }
     Timer { id: closeTimer; interval: 350; onTriggered: { if (!nameHover.hovered && !card.hovered) root.expanded = false } }
     RowLayout {
