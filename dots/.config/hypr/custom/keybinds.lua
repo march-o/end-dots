@@ -14,8 +14,20 @@ end
 
 local align_key = "SUPER + Space"
 if is_file_exists(HOME .. "/.local/bin/sonos-duck") then
-    hl.bind("SUPER + Space", hl.dsp.exec_cmd("$HOME/.local/bin/sonos-duck"),
-        { description = "Sonos: Toggle Living Room volume at 10%" })
+    local held = false
+    hl.bind("SUPER + Space", function()
+        held = true
+        hl.exec_cmd("$HOME/.local/bin/sonos-duck press")
+    end, { description = "Sonos: Hold Living Room volume at 15%" })
+
+    -- Release either key first, even if the modifier mask has already changed.
+    -- Hyprland reports XKB keycodes for Space, Super_L and Super_R.
+    hl.on("input.keyboard.key", function(code, _, state)
+        if held and state == 0 and (code == 65 or code == 133 or code == 134) then
+            held = false
+            hl.exec_cmd("$HOME/.local/bin/sonos-duck release")
+        end
+    end)
     align_key = "SUPER + SHIFT + Space"
 end
 hl.bind(align_key, require("custom.workspace-alignment"),

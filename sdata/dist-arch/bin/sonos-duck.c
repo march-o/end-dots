@@ -8,7 +8,7 @@
 // Living Room Era 100. Talk directly to the speaker on the LAN.
 #define CONTROL_URL "http://192.168.8.7:1400/MediaRenderer/RenderingControl/Control"
 #define SERVICE "urn:schemas-upnp-org:service:RenderingControl:1"
-enum { DUCK_VOLUME = 10 };
+enum { DUCK_VOLUME = 15 };
 
 struct response {
     char data[2048];
@@ -63,8 +63,11 @@ static int volume_request(CURL *curl, int volume)
     return current;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc != 2 || (strcmp(argv[1], "press") && strcmp(argv[1], "release")))
+        return 1;
+    int releasing = strcmp(argv[1], "release") == 0;
     const char *runtime = getenv("XDG_RUNTIME_DIR");
     if (!runtime || chdir(runtime) != 0)
         return 1;
@@ -81,27 +84,32 @@ int main(void)
     curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receive);
 
-    int current = volume_request(curl, -1);
-    if (current < 0)
-        return 1;
-    // Only restore while the speaker is still at the ducked level.
     int target = DUCK_VOLUME;
-    if (current == DUCK_VOLUME) {
+    if (releasing) {
         rewind(state);
         if (fscanf(state, "%d", &target) != 1 || target <= DUCK_VOLUME || target > 100)
             return 0;
-    } else if (current < DUCK_VOLUME) {
-        return 0;
-    } else {
-        if (ftruncate(fileno(state), 0) != 0 || fprintf(state, "%d", current) < 0 ||
-            fflush(state) != 0)
-            return 1;
     }
 
-    if (volume_request(curl, target) < 0)
+    int current = volume_request(curl, -1);
+    if (current < 0)
         return 1;
-    if (target != DUCK_VOLUME && ftruncate(fileno(state), 0) != 0)
-        return 1;
+    if (releasing) {
+        // Respect manual volume changes made while the shortcut was held.
+        if (current == DUCK_VOLUME && volume_request(curl, target) < 0)
+            return 1;
+        if (ftruncate(fileno(state), 0) != 0)
+            return 1;
+    } else {
+        if (ftruncate(fileno(state), 0) != 0)
+            return 1;
+        if (current <= DUCK_VOLUME)
+            return 0;
+        if (fprintf(state, "%d", current) < 0 || fflush(state) != 0)
+            return 1;
+        if (volume_request(curl, target) < 0)
+            return 1;
+    }
     curl_easy_cleanup(curl);
     fclose(state);
     return 0;
