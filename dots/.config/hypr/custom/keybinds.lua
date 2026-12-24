@@ -15,7 +15,7 @@ end
 local align_key = "SUPER + Space"
 if is_file_exists(HOME .. "/.local/bin/sonos-duck") then
     hl.bind("SUPER + Space", hl.dsp.exec_cmd("$HOME/.local/bin/sonos-duck"),
-        { description = "Sonos: Toggle Living Room volume at 5%" })
+        { description = "Sonos: Toggle Living Room volume at 10%" })
     align_key = "SUPER + SHIFT + Space"
 end
 hl.bind(align_key, require("custom.workspace-alignment"),
