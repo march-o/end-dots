@@ -61,6 +61,8 @@ install_user_config() {
   install -Dm644 "$repo_root/dots/.config/hypr/hyprland/env.lua" "$HOME/.config/hypr/hyprland/env.lua"
   install -Dm644 "$repo_root/dots/.config/hypr/hyprland/execs.lua" "$HOME/.config/hypr/hyprland/execs.lua"
   if [[ "${LAPTOP:-0}" == "0" ]]; then
+    gcc -O2 -Wall -Wextra "$repo_root/sdata/dist-arch/bin/sonos-duck.c" -lcurl \
+      -o "$HOME/.local/bin/sonos-duck"
     install -Dm644 "$repo_root/sdata/dist-arch/config/desktop-displays.lua" "$HOME/.config/hypr/custom/desktop-displays.lua"
     install -Dm644 "$repo_root/sdata/dist-arch/config/hypridle-pc.conf" "$HOME/.config/hypr/hypridle.conf"
   else

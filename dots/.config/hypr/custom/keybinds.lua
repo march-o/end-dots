@@ -12,8 +12,13 @@ for _, key in ipairs({ "SUPER_L", "SUPER_R" }) do
         { release = true, description = "Shell: Toggle workspace overview" })
 end
 
--- Close gaps between occupied numbered workspaces without rebuilding layouts.
-hl.bind("SUPER + Space", require("custom.workspace-alignment"),
+local align_key = "SUPER + Space"
+if is_file_exists(HOME .. "/.local/bin/sonos-duck") then
+    hl.bind("SUPER + Space", hl.dsp.exec_cmd("$HOME/.local/bin/sonos-duck"),
+        { description = "Sonos: Toggle Living Room volume at 5%" })
+    align_key = "SUPER + SHIFT + Space"
+end
+hl.bind(align_key, require("custom.workspace-alignment"),
     { description = "Workspace: Align occupied workspaces" })
 
 if is_file_exists(HOME .. "/.config/hypr/.laptop-keyboard") then
