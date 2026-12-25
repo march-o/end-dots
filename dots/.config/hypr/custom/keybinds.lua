@@ -18,7 +18,7 @@ if is_file_exists(HOME .. "/.local/bin/sonos-duck") then
     hl.bind("SUPER + Space", function()
         held = true
         hl.exec_cmd("$HOME/.local/bin/sonos-duck press")
-    end, { description = "Sonos: Hold Living Room volume at 15%" })
+    end, { description = "Sonos: Hold Living Room volume at 10%" })
 
     -- Release either key first, even if the modifier mask has already changed.
     -- Hyprland reports XKB keycodes for Space, Super_L and Super_R.

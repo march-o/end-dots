@@ -8,7 +8,7 @@
 // Living Room Era 100. Talk directly to the speaker on the LAN.
 #define CONTROL_URL "http://192.168.8.7:1400/MediaRenderer/RenderingControl/Control"
 #define SERVICE "urn:schemas-upnp-org:service:RenderingControl:1"
-enum { DUCK_VOLUME = 15 };
+enum { DUCK_VOLUME = 10 };
 
 struct response {
     char data[2048];
