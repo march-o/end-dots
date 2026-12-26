@@ -19,7 +19,8 @@ class PlaybackPolicy(unittest.TestCase):
     def setUp(self):
         tree=ast.parse(module.REMOTE)
         tree.body=[n for n in tree.body if isinstance(n,(ast.FunctionDef,ast.ClassDef))]
-        self.ns={'time':time,'urllib':urllib,'room_entity':'media_player.room','room_name':'Living Room',
+        self.ns={'time':time,'urllib':urllib,'subprocess':subprocess,
+                 'room_entity':'media_player.room','room_name':'Living Room',
                  'music':{'account_entity':'media_player.spotifyplus','preparation_device':'ash-music'},
                  'params':{},'cache':{'room_mode':True}}
         exec(compile(tree,'remote-policy','exec'),self.ns)
@@ -33,28 +34,37 @@ class PlaybackPolicy(unittest.TestCase):
         self.ns.update(call=self.call,room=Mock(side_effect=lambda:copy.deepcopy(self.speaker)),
                        save=Mock(),devices=Mock(return_value=['Living Room','PC']))
 
-    def test_next_is_one_local_command_without_cloud_or_metadata_precheck(self):
-        result=self.ns['control']('next')
-        self.assertEqual(self.call.call_count,1)
-        self.call.assert_called_once_with('services/media_player/media_next_track',{'entity_id':'media_player.room'})
+    def test_transport_uses_sonos_coordinator_without_home_access(self):
+        speaker = Mock(player_name='Living Room')
+        soco = Mock()
+        soco.SoCo.return_value = speaker
+        target = speaker.group.coordinator
+        self.ns['cache']['speaker_ip'] = '192.0.2.1'
+
+        def run(args, input, **kwargs):
+            with patch.object(sys, 'argv', args[5:]), patch.dict(sys.modules, soco=soco):
+                exec(input, {})
+            return subprocess.CompletedProcess(args, 0)
+
+        with patch.object(subprocess, 'run', side_effect=run) as worker:
+            for action in ['next', 'pause', 'previous']:
+                self.assertTrue(self.ns['control'](action)['ok'])
+            self.ns['control']('seek', 72.5)
+            self.assertEqual(worker.call_count, 4)
+        target.next.assert_called_once_with()
+        target.pause.assert_called_once_with()
+        target.previous.assert_called_once_with()
+        target.seek.assert_called_once_with('00:01:12')
+        soco.discover.assert_not_called()
+        self.call.assert_not_called()
         self.ns['room'].assert_not_called()
-        self.assertTrue(result['ok'])
-
-    def test_pause_is_immediate_even_without_a_spotify_session(self):
-        self.ns['control']('pause')
-        self.call.assert_called_once_with('services/media_player/media_pause',{'entity_id':'media_player.room'})
-
-    def test_seek_and_previous_do_not_reconnect_or_restart_a_playlist(self):
-        self.ns['control']('seek',12.5)
-        self.ns['control']('previous')
-        self.assertEqual([x.args[0] for x in self.call.call_args_list],
-                         ['services/media_player/media_seek','services/media_player/media_previous_track'])
-        self.assertEqual(self.call.call_args_list[0].args[1]['seek_position'],12.5)
 
     def test_uncertain_skip_is_not_retried(self):
-        self.call.side_effect=self.ns['DeviceError']('Delivery uncertain')
-        with self.assertRaises(self.ns['DeviceError']):self.ns['control']('next')
-        self.assertEqual(self.call.call_count,1)
+        with patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired('docker', 8)) as worker:
+            with self.assertRaisesRegex(self.ns['DeviceError'], 'timed out'):
+                self.ns['control']('next')
+            worker.assert_called_once()
+        self.call.assert_not_called()
 
     def test_play_uses_canonical_resume_and_selection_uses_transfer(self):
         self.call.return_value={'service_response':{'verified':True}}

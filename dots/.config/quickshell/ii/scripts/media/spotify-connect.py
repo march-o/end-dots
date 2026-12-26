@@ -54,13 +54,32 @@ def call(path,payload=None,timeout=5):
         raise DeviceError('Home playback request failed (HTTP '+str(error.code)+').')
     except (urllib.error.URLError,TimeoutError):raise DeviceError('Home playback request timed out; it was not retried.')
 def control(action,value=None):
-    # Transport commands never wait for metadata, discovery, a cloud read,
-    # or the status cache lock. No skip/seek/recovery is retried automatically.
     if action=='play':return play_room(resume=True)
-    names={'pause':'media_pause','next':'media_next_track','previous':'media_previous_track','seek':'media_seek'}
-    data={'entity_id':room_entity}
-    if action=='seek':data['seek_position']=max(0,float(value))
-    call('services/media_player/'+names[action],data)
+    # A failed Spotify status check or HA token lookup must not block local transport.
+    command = r'''import sys, soco
+soco.config.REQUEST_TIMEOUT = 2
+ip, name, action, position = sys.argv[1:]
+speaker = soco.SoCo(ip) if ip else None
+if speaker is None or speaker.player_name != name:
+    speaker = next((p for p in soco.discover(timeout=2) or [] if p.player_name == name), None)
+if speaker is None:
+    raise RuntimeError("Speaker unavailable")
+target = speaker.group.coordinator
+if action == "seek":
+    minutes, seconds = divmod(int(float(position)), 60)
+    hours, minutes = divmod(minutes, 60)
+    target.seek(f"{hours:02}:{minutes:02}:{seconds:02}")
+else:
+    {"pause": target.pause, "next": target.next, "previous": target.previous}[action]()
+'''
+    args = ['docker','exec','-i','homeassistant','python3','-',cache.get('speaker_ip',''),
+            room_name,action,str(value)]
+    try:
+        result = subprocess.run(args, input=command, text=True, capture_output=True, timeout=8)
+    except subprocess.TimeoutExpired:
+        raise DeviceError('Living Room command timed out. Check playback before trying again.')
+    if result.returncode:
+        raise DeviceError('Living Room could not confirm the command. Check playback before trying again.')
     return {'ok':True,'accepted':True}
 def play_room(resume=False):
     operation='resume' if resume else 'transfer'
