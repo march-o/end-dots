@@ -181,7 +181,9 @@ Singleton {
                             return
                         }
                         root.connectError = ""
-                        root.connectWarning = data.warning ?? ""
+                        // A fresh Sonos snapshot still supports transport when
+                        // the cloud cannot confirm the native Spotify player.
+                        root.connectWarning = room.active ? "" : (data.warning ?? "")
                         // A status request started before a volume write must not
                         // undo that write when its older snapshot arrives later.
                         if (room.active && connect.volumeSnapshot !== volumeControl.revision)

@@ -39,6 +39,8 @@ class PlaybackPolicy(unittest.TestCase):
         soco = Mock()
         soco.SoCo.return_value = speaker
         target = speaker.group.coordinator
+        target.get_current_track_info.return_value = {'uri': 'x-sonos-vli:room,spotify:track:ROOM'}
+        target.get_current_transport_info.return_value = {'current_transport_state': 'PAUSED_PLAYBACK'}
         self.ns['cache']['speaker_ip'] = '192.0.2.1'
 
         def run(args, input, **kwargs):
@@ -47,10 +49,14 @@ class PlaybackPolicy(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0)
 
         with patch.object(subprocess, 'run', side_effect=run) as worker:
-            for action in ['next', 'pause', 'previous']:
+            for action in ['next', 'pause', 'previous', 'play']:
                 self.assertTrue(self.ns['control'](action)['ok'])
             self.ns['control']('seek', 72.5)
-            self.assertEqual(worker.call_count, 4)
+            self.assertEqual(worker.call_count, 5)
+            target.get_current_track_info.return_value = {'uri': 'x-sonos-htastream:room'}
+            with self.assertRaisesRegex(RuntimeError, 'No Spotify Connect'):
+                self.ns['control']('play')
+        target.play.assert_called_once_with()
         target.next.assert_called_once_with()
         target.pause.assert_called_once_with()
         target.previous.assert_called_once_with()
@@ -66,15 +72,15 @@ class PlaybackPolicy(unittest.TestCase):
             worker.assert_called_once()
         self.call.assert_not_called()
 
-    def test_play_uses_canonical_resume_and_selection_uses_transfer(self):
+    def test_idle_play_uses_canonical_resume_and_selection_uses_transfer(self):
         self.call.return_value={'service_response':{'verified':True}}
-        self.ns['control']('play');self.ns['select']('Living Room')
+        self.ns['play_room'](resume=True);self.ns['select']('Living Room')
         self.assertEqual([x.args[0] for x in self.call.call_args_list],
             ['services/home_music/resume?return_response','services/home_music/transfer?return_response'])
 
     def test_unconfirmed_resume_does_not_claim_success(self):
         self.call.return_value={'service_response':{'verified':False,'reason':'Session unconfirmed'}}
-        with self.assertRaisesRegex(self.ns['DeviceError'],'unconfirmed'):self.ns['control']('play')
+        with self.assertRaisesRegex(self.ns['DeviceError'],'unconfirmed'):self.ns['play_room'](resume=True)
         self.assertEqual(self.call.call_count,1)
 
     def test_other_devices_use_modern_authorization_owner(self):
@@ -99,6 +105,25 @@ class PlaybackPolicy(unittest.TestCase):
         self.assertTrue(result['room']['playing'])
         self.assertEqual(result['room']['uri'],'spotify:track:ROOM')
         self.assertIn('unavailable',result['warning'])
+
+    def test_paused_connect_stream_keeps_transport_when_spotify_omits_device(self):
+        self.speaker['state'] = 'paused'
+        self.playback['spotify'] = {'playing': False, 'device': None, 'track_uri': None}
+        self.call.return_value = {'service_response': {'ready': True, 'playback': self.playback}}
+        room = self.ns['output']()['room']
+        self.assertTrue(room['active'])
+        self.assertFalse(room['playing'])
+        self.assertTrue(room['can_next'])
+        self.assertIsNone(room['connected'])
+        self.assertEqual(room['uri'], self.speaker['uri'])
+
+    def test_stale_cloud_track_does_not_disable_transport_or_pair_wrong_player(self):
+        self.speaker['uri'] = 'spotify:track:NEW'
+        self.call.return_value = {'service_response': {'ready': True, 'playback': self.playback}}
+        room = self.ns['output']()['room']
+        self.assertTrue(room['active'])
+        self.assertIsNone(room['connected'])
+        self.assertEqual(room['uri'], self.speaker['uri'])
 
     def test_stale_selected_room_does_not_activate_an_empty_speaker(self):
         self.speaker.update(state='paused',uri='',title='')

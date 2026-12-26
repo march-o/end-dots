@@ -54,7 +54,6 @@ def call(path,payload=None,timeout=5):
         raise DeviceError('Home playback request failed (HTTP '+str(error.code)+').')
     except (urllib.error.URLError,TimeoutError):raise DeviceError('Home playback request timed out; it was not retried.')
 def control(action,value=None):
-    if action=='play':return play_room(resume=True)
     # A failed Spotify status check or HA token lookup must not block local transport.
     command = r'''import sys, soco
 soco.config.REQUEST_TIMEOUT = 2
@@ -65,7 +64,18 @@ if speaker is None or speaker.player_name != name:
 if speaker is None:
     raise RuntimeError("Speaker unavailable")
 target = speaker.group.coordinator
-if action == "seek":
+if action == "play":
+    # Resume only the paused Connect stream. A room can switch to TV or a
+    # local queue between the last poll and the click.
+    uri = target.get_current_track_info().get("uri", "")
+    if not (uri.startswith("x-sonos-vli:") and ",spotify:" in uri):
+        raise RuntimeError("No Spotify Connect stream")
+    state = target.get_current_transport_info()["current_transport_state"]
+    if state == "PAUSED_PLAYBACK":
+        target.play()
+    elif state != "PLAYING":
+        raise RuntimeError("No paused Spotify Connect stream")
+elif action == "seek":
     minutes, seconds = divmod(int(float(position)), 60)
     hours, minutes = divmod(minutes, 60)
     target.seek(f"{hours:02}:{minutes:02}:{seconds:02}")
@@ -98,7 +108,9 @@ def select(source):
 def room():
     probe=r'''import json,sys,soco,xml.etree.ElementTree as ET,urllib.parse
 soco.config.REQUEST_TIMEOUT=2
-s=soco.SoCo(sys.argv[1]) if sys.argv[1] else next((p for p in soco.discover(timeout=2) or [] if p.player_name==sys.argv[2]),None)
+s=soco.SoCo(sys.argv[1]) if sys.argv[1] else None
+if s is None or s.player_name != sys.argv[2]:
+ s=next((p for p in soco.discover(timeout=2) or [] if p.player_name==sys.argv[2]),None)
 if s is None:raise RuntimeError('Speaker unavailable')
 ip=s.ip_address;volume=s.volume/100;s=s.group.coordinator
 transport=s.get_current_transport_info()['current_transport_state'];t=s.get_current_track_info()
@@ -166,13 +178,20 @@ def output():
         response=call('services/home_music/status?return_response',{}).get('service_response',{})
         if response.get('playback'):
             playback=response['playback'];sp=playback['spotify'];native=playback['sonos']
-            connected=bool(sp.get('device')==room_name and native.get('source')=='Spotify Connect'
-                and sp.get('track_uri') and sp.get('track_uri')==native.get('track_uri'))
+            # Spotify can omit its active device when paused. Only a positive
+            # identification can rule out the speaker's own Connect stream.
+            if sp.get('device') and sp['device']!=room_name:
+                connected=False
+            elif sp.get('device')==room_name and native.get('source')=='Spotify Connect':
+                if sp.get('track_uri') and sp['track_uri']==native.get('track_uri')==r.get('uri'):
+                    connected=True
+            elif sp.get('device')==room_name and native.get('source'):
+                connected=False
         else:warning=response.get('reason') or 'Spotify confirmation is unavailable.'
     except DeviceError as error:warning=str(error)
     source=sp.get('device') or ''
     observed_connect=r.get('source')=='Spotify Connect' and bool(r.get('uri'))
-    active=(connected is True and observed_connect) or (connected is None and observed_connect)
+    active=observed_connect and connected is not False and r['state'] in ('playing','paused','buffering')
     if connected is True:save({'room_mode':True})
     elif source and source!=room_name:save({'room_mode':False})
     if connected is False and source==room_name:warning='Living Room is outside Spotify Connect. Select it to reconnect.'
@@ -218,7 +237,7 @@ def main():
         if not math.isfinite(value):raise ValueError('Invalid volume')
         request['value']=max(0,min(1,value))
     code=(VOLUME_REMOTE if action=='room-volume' else REMOTE).replace('REQUEST',repr(request),1)
-    timeout=10 if action=='room-volume' else (18 if action=='status' else (35 if action in ['play-room','select'] or request.get('control')=='play' else 10))
+    timeout=18 if action=='status' else (35 if action in ['play-room','select'] else 10)
     result=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=3','ash','python3','-'],input=code,text=True,capture_output=True,timeout=timeout)
     if result.returncode:raise RuntimeError('Home connection unavailable')
     print(json.dumps(json.loads(result.stdout)))
