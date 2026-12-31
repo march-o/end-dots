@@ -80,6 +80,10 @@ install_user_config() {
     systemctl --user daemon-reload
     systemctl --user enable agent-dictation.service
     systemctl --user restart agent-dictation.service
+    # Kestrel owns its wake word listener, models and services.
+    if [[ -x "$HOME/projects/kestrel/bin/install-pc" ]]; then
+      "$HOME/projects/kestrel/bin/install-pc"
+    fi
     install -Dm644 "$repo_root/sdata/dist-arch/config/desktop-displays.lua" "$HOME/.config/hypr/custom/desktop-displays.lua"
     install -Dm644 "$repo_root/sdata/dist-arch/config/hypridle-pc.conf" "$HOME/.config/hypr/hypridle.conf"
   else
