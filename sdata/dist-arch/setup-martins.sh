@@ -61,8 +61,24 @@ install_user_config() {
   install -Dm644 "$repo_root/dots/.config/hypr/hyprland/env.lua" "$HOME/.config/hypr/hyprland/env.lua"
   install -Dm644 "$repo_root/dots/.config/hypr/hyprland/execs.lua" "$HOME/.config/hypr/hyprland/execs.lua"
   if [[ "${LAPTOP:-0}" == "0" ]]; then
+    sudo pacman -S --needed --noconfirm sox
+    if [[ ! -e "$HOME/.claude/keybindings.json" ]]; then
+      install -Dm600 "$repo_root/sdata/dist-arch/config/claude-keybindings.json" "$HOME/.claude/keybindings.json"
+    fi
     gcc -O2 -Wall -Wextra "$repo_root/sdata/dist-arch/bin/sonos-duck.c" -lcurl \
       -o "$HOME/.local/bin/sonos-duck"
+    local dictation="$HOME/.local/share/agent-dictation"
+    install -Dm644 "$repo_root/sdata/dist-arch/bin/agent-dictation.py" "$dictation/agent-dictation.py"
+    if [[ ! -x "$dictation/venv/bin/python" ]]; then
+      uv venv --python 3.12 "$dictation/venv"
+    fi
+    uv pip install --python "$dictation/venv/bin/python" faster-whisper==1.2.1
+    "$dictation/venv/bin/python" -c 'from faster_whisper.utils import download_model; download_model("base")'
+    install -Dm644 "$repo_root/sdata/dist-arch/config/agent-dictation.service" \
+      "$HOME/.config/systemd/user/agent-dictation.service"
+    systemctl --user daemon-reload
+    systemctl --user enable agent-dictation.service
+    systemctl --user restart agent-dictation.service
     install -Dm644 "$repo_root/sdata/dist-arch/config/desktop-displays.lua" "$HOME/.config/hypr/custom/desktop-displays.lua"
     install -Dm644 "$repo_root/sdata/dist-arch/config/hypridle-pc.conf" "$HOME/.config/hypr/hypridle.conf"
   else

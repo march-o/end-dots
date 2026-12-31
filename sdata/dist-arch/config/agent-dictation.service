@@ -1,0 +1,13 @@
+[Unit]
+Description=Local push-to-talk dictation for Codex
+After=pipewire-pulse.service
+
+[Service]
+ExecStart=%h/.local/share/agent-dictation/venv/bin/python %h/.local/share/agent-dictation/agent-dictation.py
+Restart=on-failure
+RestartSec=3
+UMask=0077
+Environment=HF_HUB_OFFLINE=1
+
+[Install]
+WantedBy=default.target

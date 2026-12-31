@@ -15,16 +15,76 @@ end
 local align_key = "SUPER + Space"
 if is_file_exists(HOME .. "/.local/bin/sonos-duck") then
     local held = false
+    local voice_timer
+
+    -- Kitty titles are conversation names. Check the foreground PTY process.
+    local function foreground_agent(pid)
+        local pending = { pid }
+        local agent
+        while #pending > 0 do
+            local child = table.remove(pending)
+            local proc = "/proc/" .. child
+            local children = io.open(proc .. "/task/" .. child .. "/children", "r")
+            if children then
+                for id in children:read("*a"):gmatch("%d+") do
+                    table.insert(pending, id)
+                end
+                children:close()
+            end
+            local stat = io.open(proc .. "/stat", "r")
+            if stat then
+                local name, group, tty, foreground = stat:read("*a"):match(
+                    "^%d+ %((.*)%) %S+ %d+ (%d+) %d+ (%d+) (%-?%d+)")
+                stat:close()
+                if (name == "claude" or name == "codex") and tty ~= "0" and group == foreground then
+                    if agent then return nil end
+                    agent = name
+                end
+            end
+        end
+        return agent
+    end
+
+    local function stop_voice()
+        if voice_timer then
+            voice_timer:set_enabled(false)
+            voice_timer = nil
+        end
+    end
+
+    local function claude_voice(window)
+        -- Claude's meta+k starts immediately and needs repeated presses to stay active.
+        local function repeat_key()
+            local active = hl.get_active_window()
+            if not active or active.address ~= window.address then
+                stop_voice()
+                return
+            end
+            hl.dispatch(hl.dsp.send_key_state({ mods = "ALT", key = "k", state = "down" }))
+            hl.dispatch(hl.dsp.send_key_state({ mods = "ALT", key = "k", state = "up" }))
+        end
+        repeat_key()
+        voice_timer = hl.timer(repeat_key, { timeout = 75, type = "repeat" })
+    end
+
     hl.bind("SUPER + Space", function()
+        if held then return end
         held = true
-        hl.exec_cmd("$HOME/.local/bin/sonos-duck press")
-    end, { description = "Sonos: Hold Living Room volume at 10%" })
+        local window = hl.get_active_window()
+        local pid = window and window.class:lower() == "kitty" and window.pid or 0
+        local agent = pid > 0 and foreground_agent(pid)
+        hl.exec_cmd("$HOME/.local/bin/sonos-duck press " .. (agent == "codex" and pid or 0))
+        if agent == "claude" then
+            claude_voice(window)
+        end
+    end, { description = "Hold: Duck Sonos to 10% and dictate in Codex or Claude Code" })
 
     -- Release either key first, even if the modifier mask has already changed.
     -- Hyprland reports XKB keycodes for Space, Super_L and Super_R.
     hl.on("input.keyboard.key", function(code, _, state)
         if held and state == 0 and (code == 65 or code == 133 or code == 134) then
             held = false
+            stop_voice()
             hl.exec_cmd("$HOME/.local/bin/sonos-duck release")
         end
     end)

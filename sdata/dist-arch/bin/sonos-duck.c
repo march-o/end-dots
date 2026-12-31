@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 // Living Room Era 100. Talk directly to the speaker on the LAN.
@@ -63,9 +65,20 @@ static int volume_request(CURL *curl, int volume)
     return current;
 }
 
+// Notify the local recorder before any network I/O. Sonos also works without it.
+static void dictation(const char *event)
+{
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    if (fd < 0)
+        return;
+    struct sockaddr_un address = { .sun_family = AF_UNIX, .sun_path = "agent-dictation.sock" };
+    sendto(fd, event, strlen(event), 0, (struct sockaddr *)&address, sizeof address);
+    close(fd);
+}
+
 int main(int argc, char **argv)
 {
-    if (argc != 2 || (strcmp(argv[1], "press") && strcmp(argv[1], "release")))
+    if (argc < 2 || argc > 3 || (strcmp(argv[1], "press") && strcmp(argv[1], "release")))
         return 1;
     int releasing = strcmp(argv[1], "release") == 0;
     const char *runtime = getenv("XDG_RUNTIME_DIR");
@@ -74,6 +87,10 @@ int main(int argc, char **argv)
     FILE *state = fopen("sonos-duck.volume", "a+");
     if (!state || flock(fileno(state), LOCK_EX) != 0)
         return 1;
+    if (releasing)
+        dictation("release");
+    else if (argc == 3 && atoi(argv[2]) > 0)
+        dictation(argv[2]);
 
     CURL *curl = curl_easy_init();
     if (!curl)
