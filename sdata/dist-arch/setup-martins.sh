@@ -61,7 +61,8 @@ install_user_config() {
   install -Dm644 "$repo_root/dots/.config/hypr/hyprland/env.lua" "$HOME/.config/hypr/hyprland/env.lua"
   install -Dm644 "$repo_root/dots/.config/hypr/hyprland/execs.lua" "$HOME/.config/hypr/hyprland/execs.lua"
   if [[ "${LAPTOP:-0}" == "0" ]]; then
-    sudo pacman -S --needed --noconfirm sox
+    # Claude's native ALSA recorder needs PipeWire as the default capture device.
+    sudo pacman -S --needed --noconfirm pipewire-alsa sox
     if [[ ! -e "$HOME/.claude/keybindings.json" ]]; then
       install -Dm600 "$repo_root/sdata/dist-arch/config/claude-keybindings.json" "$HOME/.claude/keybindings.json"
     fi
