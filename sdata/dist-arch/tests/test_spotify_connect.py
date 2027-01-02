@@ -1,11 +1,16 @@
 '''Exercise fast widget transport and canonical state without credentials/network.'''
 import ast
 import copy
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import importlib.util
+import json
 import math
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import unittest
 import urllib.parse
@@ -19,7 +24,10 @@ class PlaybackPolicy(unittest.TestCase):
     def setUp(self):
         tree=ast.parse(module.REMOTE)
         tree.body=[n for n in tree.body if isinstance(n,(ast.FunctionDef,ast.ClassDef))]
-        self.ns={'time':time,'urllib':urllib,'subprocess':subprocess,
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.ns={'time':time,'urllib':urllib,'subprocess':subprocess,'fcntl':fcntl,'json':json,
+                 'cache_path':Path(temp.name)/'offline.json',
                  'room_entity':'media_player.room','room_name':'Living Room',
                  'music':{'account_entity':'media_player.spotifyplus','preparation_device':'ash-music'},
                  'params':{},'cache':{'room_mode':True}}
@@ -32,7 +40,7 @@ class PlaybackPolicy(unittest.TestCase):
                        'sonos':{'source':'Spotify Connect','track_uri':'spotify:track:ROOM'}}
         self.call=Mock(return_value=[])
         self.ns.update(call=self.call,room=Mock(side_effect=lambda:copy.deepcopy(self.speaker)),
-                       save=Mock(),devices=Mock(return_value=['Living Room','PC']))
+                       save=Mock(wraps=self.ns['save']),devices=Mock(return_value=['Living Room','PC']))
 
     def test_transport_uses_sonos_coordinator_without_home_access(self):
         speaker = Mock(player_name='Living Room')
@@ -106,6 +114,58 @@ class PlaybackPolicy(unittest.TestCase):
         self.assertEqual(result['room']['uri'],'spotify:track:ROOM')
         self.assertIn('unavailable',result['warning'])
 
+    def test_budget_is_shared_across_processes_and_keeps_speaker_reads_fresh(self):
+        self.call.return_value = {'service_response': {'playback': self.playback}}
+        with patch.object(time, 'time', return_value=1000) as clock:
+            self.assertTrue(self.ns['output']()['room']['connected'])
+            self.ns['cache'] = {}
+            self.speaker.update(state='paused', position=37, volume=.6)
+            for offset in (0, .6, 5, 299):
+                clock.return_value = 1000 + offset
+                room = self.ns['output']()['room']
+                self.assertIsNone(room['connected'])
+                self.assertTrue(room['active'] and room['can_next'])
+                self.assertFalse(room['playing'])
+                self.assertEqual((room['position'], room['volume']), (37, .6))
+            self.call.assert_called_once()
+            clock.return_value = 1300
+            self.assertTrue(self.ns['output']()['room']['connected'])
+            self.assertEqual(self.call.call_count, 2)
+            self.assertEqual(self.ns['room'].call_count, 6)
+
+    def test_failed_attempt_consumes_budget_but_idle_resume_is_independent(self):
+        self.call.side_effect = self.ns['DeviceError']('Unavailable')
+        self.ns['output']()
+        self.ns['output']()
+        self.call.assert_called_once()
+        self.call.side_effect = None
+        self.call.return_value = {'service_response': {'verified': True}}
+        self.ns['play_room'](resume=True)
+        self.assertEqual(self.call.call_count, 2)
+        self.assertEqual(self.call.call_args.args[0], 'services/home_music/resume?return_response')
+
+    def test_overlap_reserves_one_request_before_network_work(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def delayed_status(*args):
+            started.set()
+            self.assertTrue(release.wait(2))
+            return {'service_response': {'playback': self.playback}}
+
+        self.call.side_effect = delayed_status
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(self.ns['output'])
+            try:
+                self.assertTrue(started.wait(2))
+                second = pool.submit(self.ns['output']).result(timeout=1)['room']
+                self.assertTrue(second['active'])
+                self.assertIsNone(second['connected'])
+            finally:
+                release.set()
+            self.assertTrue(first.result()['room']['connected'])
+        self.call.assert_called_once()
+
     def test_paused_connect_stream_keeps_transport_when_spotify_omits_device(self):
         self.speaker['state'] = 'paused'
         self.playback['spotify'] = {'playing': False, 'device': None, 'track_uri': None}
@@ -137,9 +197,17 @@ class PlaybackPolicy(unittest.TestCase):
         self.assertFalse(self.ns['output']()['room']['active'])
 
     def test_partial_cloud_state_is_useful_when_speaker_readiness_is_false(self):
+        self.ns['cache']['last_room_track'] = {'title': 'Previous'}
         self.playback['spotify']['device']='PC'
         self.call.return_value={'service_response':{'ready':False,'playback':self.playback}}
         self.assertFalse(self.ns['output']()['room']['active'])
+        self.ns['cache'] = {'last_room_track': {'title': 'Previous'}}
+        self.assertFalse(self.ns['output']()['room']['active'])
+        self.call.assert_called_once()
+        self.call.return_value = {'service_response': {'verified': True}}
+        self.ns['play_room'](resume=True)
+        self.assertTrue(self.ns['output']()['room']['active'])
+        self.assertEqual(self.call.call_count, 2)
 
     def test_an_orphaned_local_queue_is_not_claimed_as_connect(self):
         self.playback['sonos']['source']='Spotify'
@@ -157,7 +225,7 @@ class PlaybackPolicy(unittest.TestCase):
         room = self.ns['output']()['room']
         self.assertFalse(room['active'])
         self.assertEqual(room['last_track'], track)
-        self.call.assert_called_once()
+        self.call.assert_not_called()
 
     def test_history_seeds_only_living_room_spotify_connect_tracks(self):
         self.call.return_value = [[

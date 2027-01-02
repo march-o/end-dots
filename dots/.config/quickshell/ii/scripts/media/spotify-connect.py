@@ -20,13 +20,23 @@ def read_cache():
     try:return json.loads(cache_path.read_text())
     except (OSError,ValueError):return {}
 cache=read_cache()
-def save(patch):
+def save(patch, *, reserve_status=False):
     # Serialize only a short atomic cache merge, never network or Docker work.
     with cache_path.with_suffix('.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
-        latest=read_cache();latest.update(patch)
+        latest=read_cache()
+        if reserve_status:
+            # Share the budget across SSH processes, including failed attempts.
+            now = time.time()
+            if now - latest.get('status_requested_at', 0) < 300:
+                cache.update(latest)
+                return False
+            patch['status_requested_at'] = now
+            patch['rejected_uri'] = ''
+        latest.update(patch)
         temp=cache_path.with_suffix('.tmp');temp.write_text(json.dumps(latest));temp.replace(cache_path)
     cache.update(patch)
+    return True
 _token=None
 def home_token():
     global _token
@@ -95,7 +105,9 @@ def play_room(resume=False):
     operation='resume' if resume else 'transfer'
     response=call('services/home_music/'+operation+'?return_response',{'player':room_entity},timeout=30).get('service_response',{})
     if response.get('verified') is not True:raise DeviceError(response.get('reason') or 'Playback is not confirmed; no retry was sent.')
-    save({'room_mode':True})
+    # A verified user action supersedes a prior rejection, without resetting
+    # the background budget or treating the action as a new MPRIS pairing.
+    save({'room_mode':True,'rejected_uri':''})
     return {'ok':True,'accepted':True,'verified':True}
 def select(source):
     if source==room_name:return play_room()
@@ -174,8 +186,13 @@ def output():
     # Speaker reads and canonical cloud confirmation are read-only. A cloud
     # outage is unknown confirmation, never evidence that playback stopped.
     r=room();warning='';connected=None;sp={}
-    try:
-        response=call('services/home_music/status?return_response',{}).get('service_response',{})
+    observed_connect = (r.get('source') == 'Spotify Connect' and bool(r.get('uri'))
+                        and r['state'] in ('playing','paused','buffering'))
+    if observed_connect and save({}, reserve_status=True):
+        try:
+            response=call('services/home_music/status?return_response',{}).get('service_response',{})
+        except DeviceError as error:
+            response={'reason':str(error)}
         if response.get('playback'):
             playback=response['playback'];sp=playback['spotify'];native=playback['sonos']
             # Spotify can omit its active device when paused. Only a positive
@@ -188,10 +205,14 @@ def output():
             elif sp.get('device')==room_name and native.get('source'):
                 connected=False
         else:warning=response.get('reason') or 'Spotify confirmation is unavailable.'
-    except DeviceError as error:warning=str(error)
+        if connected is False:
+            save({'rejected_uri':r['uri']})
+    elif observed_connect and cache.get('rejected_uri') == r['uri']:
+        # A deferred read cannot reverse an explicit rejection or renew a
+        # positive native pairing. Metadata always comes from the live speaker.
+        connected=False
     source=sp.get('device') or ''
-    observed_connect=r.get('source')=='Spotify Connect' and bool(r.get('uri'))
-    active=observed_connect and connected is not False and r['state'] in ('playing','paused','buffering')
+    active=observed_connect and connected is not False
     if connected is True:save({'room_mode':True})
     elif source and source!=room_name:save({'room_mode':False})
     if connected is False and source==room_name:warning='Living Room is outside Spotify Connect. Select it to reconnect.'
